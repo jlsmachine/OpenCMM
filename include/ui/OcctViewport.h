@@ -61,7 +61,7 @@ namespace OpenCMM {
         Q_OBJECT
     public:
         explicit OcctViewport(QWidget* parent = nullptr);
-        ~OcctViewport() override = default;
+        ~OcctViewport() override;
 
         // Required by Qt when Qt::WA_PaintOnScreen is set to prevent QWidget::paintEngine warnings
         QPaintEngine* paintEngine() const override { return nullptr; }
@@ -116,6 +116,7 @@ namespace OpenCMM {
         void addFittedSlotVisual(int featureId, double cx, double cy, double cz, double nx, double ny, double nz, double tx, double ty, double tz, double widthMm, double lengthMm);
         void addFittedLineVisual(int featureId, double x1, double y1, double z1, double x2, double y2, double z2);
         void highlightFittedFeature(int featureId);
+        void removeFittedFeature(int featureId);
         void setFittedFeaturesWireframe(bool wireframe);
         void clearFittedFeatures();
 
@@ -163,6 +164,8 @@ namespace OpenCMM {
         Handle(AIS_Shape) m_probeRuby;
         Handle(AIS_Shape) m_probeStem;
         bool m_probeStylusVisible = true;
+        bool m_lastProbeCollision = false;
+        bool m_lastProbeWarning = false;
 
         CmmDigitalTwin m_digitalTwin;
         CadFaceInfo m_lastSelectedFace;

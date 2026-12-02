@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "hal/PicoSerialController.h"
 #include <nlohmann/json.hpp>
+#include <cmath>
 
 namespace OpenCMM {
+
+    namespace {
+        constexpr qsizetype MAX_SERIAL_BUFFER_BYTES = 65536;
+    }
 
     PicoSerialController::PicoSerialController(QObject* parent)
         : ICmmController(parent),
@@ -13,15 +18,24 @@ namespace OpenCMM {
     }
 
     PicoSerialController::~PicoSerialController() {
-        disconnectFromPort();
+        if (m_serial && m_serial->isOpen()) {
+            m_serial->blockSignals(true);
+            m_serial->close();
+        }
     }
 
     void PicoSerialController::setAxisCalibration(const Eigen::Vector3d& scaleMm, const Eigen::Vector3i& sign) {
-        m_scaleMm = scaleMm;
-        m_sign = sign;
+        if (std::isfinite(scaleMm.x()) && scaleMm.x() > 0.0) m_scaleMm.x() = scaleMm.x();
+        if (std::isfinite(scaleMm.y()) && scaleMm.y() > 0.0) m_scaleMm.y() = scaleMm.y();
+        if (std::isfinite(scaleMm.z()) && scaleMm.z() > 0.0) m_scaleMm.z() = scaleMm.z();
+
+        m_sign.x() = (sign.x() < 0) ? -1 : 1;
+        m_sign.y() = (sign.y() < 0) ? -1 : 1;
+        m_sign.z() = (sign.z() < 0) ? -1 : 1;
     }
 
     bool PicoSerialController::connectToPort(const QString& portName, int baudRate) {
+        if (!m_serial) return false;
         if (m_serial->isOpen()) {
             m_serial->close();
         }
@@ -37,6 +51,13 @@ namespace OpenCMM {
             m_serial->setDataTerminalReady(true);
             m_serial->setRequestToSend(true);
             m_buffer.clear();
+            m_rawX = 0;
+            m_rawY = 0;
+            m_rawZ = 0;
+            m_offsetX = 0;
+            m_offsetY = 0;
+            m_offsetZ = 0;
+            m_lastProbeState = false;
             m_lastHitId = -1;
 
             m_serial->write("STREAM_ON\n");
@@ -50,7 +71,7 @@ namespace OpenCMM {
     }
 
     void PicoSerialController::disconnectFromPort() {
-        if (m_serial->isOpen()) {
+        if (m_serial && m_serial->isOpen()) {
             m_serial->close();
             emit connectionStatusChanged(false, "Disconnected from serial port.");
         }
@@ -61,13 +82,11 @@ namespace OpenCMM {
     }
 
     void PicoSerialController::zeroAxes() {
+        // Software tare only: keep hardware encoder counts monotonic so DRO does not
+        // double-zero and jump to -m_offsetX when an async firmware ZERO arrives.
         m_offsetX = m_rawX;
         m_offsetY = m_rawY;
         m_offsetZ = m_rawZ;
-
-        if (isConnected()) {
-            m_serial->write("ZERO\n");
-        }
 
         Position3D zeroPos{ 0.0, 0.0, 0.0 };
         emit positionUpdated(zeroPos);
@@ -85,23 +104,53 @@ namespace OpenCMM {
             return;
         }
         m_buffer.append(m_serial->readAll());
-        int newlineIdx = -1;
-        while ((newlineIdx = m_buffer.indexOf('\n')) != -1) {
-            QByteArray line = m_buffer.left(newlineIdx).trimmed();
-            m_buffer.remove(0, newlineIdx + 1);
+        if (m_buffer.size() > MAX_SERIAL_BUFFER_BYTES) {
+            // Prevent unbounded memory growth from malformed streams lacking '\n'
+            const qsizetype lastNl = m_buffer.lastIndexOf('\n');
+            if (lastNl >= 0) {
+                m_buffer.remove(0, lastNl + 1);
+            }
+            else {
+                m_buffer.clear();
+                return;
+            }
+        }
+
+        qsizetype start = 0;
+        qsizetype newlineIdx = -1;
+        while ((newlineIdx = m_buffer.indexOf('\n', start)) != -1) {
+            QByteArray line = m_buffer.mid(start, newlineIdx - start).trimmed();
+            start = newlineIdx + 1;
             if (!line.isEmpty()) {
                 emit rawLineReceived(QString::fromUtf8(line));
                 parseJsonLine(line);
             }
+        }
+        if (start > 0) {
+            m_buffer.remove(0, start);
         }
     }
 
     void PicoSerialController::parseJsonLine(const QByteArray& line) {
         try {
             auto j = nlohmann::json::parse(line.constBegin(), line.constEnd());
+            if (!j.is_object()) {
+                return;
+            }
 
             const std::string msgType = j.value("type", "");
             if (msgType == "pong") {
+                return;
+            }
+            if (msgType == "hello" || msgType == "boot") {
+                // Firmware restarted: reset hit deduplication state
+                m_lastHitId = -1;
+                m_lastProbeState = false;
+                return;
+            }
+
+            const bool hasCoords = j.contains("x") || j.contains("y") || j.contains("z");
+            if (!hasCoords && msgType != "dro" && msgType != "hit") {
                 return;
             }
 
@@ -109,10 +158,14 @@ namespace OpenCMM {
             if (j.contains("y")) m_rawY = j["y"].get<int32_t>();
             if (j.contains("z")) m_rawZ = j["z"].get<int32_t>();
 
+            const int64_t dx = static_cast<int64_t>(m_rawX) - static_cast<int64_t>(m_offsetX);
+            const int64_t dy = static_cast<int64_t>(m_rawY) - static_cast<int64_t>(m_offsetY);
+            const int64_t dz = static_cast<int64_t>(m_rawZ) - static_cast<int64_t>(m_offsetZ);
+
             Position3D pos{
-                (m_rawX - m_offsetX) * m_scaleMm.x() * m_sign.x(),
-                (m_rawY - m_offsetY) * m_scaleMm.y() * m_sign.y(),
-                (m_rawZ - m_offsetZ) * m_scaleMm.z() * m_sign.z()
+                static_cast<double>(dx) * m_scaleMm.x() * m_sign.x(),
+                static_cast<double>(dy) * m_scaleMm.y() * m_sign.y(),
+                static_cast<double>(dz) * m_scaleMm.z() * m_sign.z()
             };
 
             emit positionUpdated(pos);
@@ -139,7 +192,10 @@ namespace OpenCMM {
                     probeTriggeredNow = (j["probe"].get<int>() != 0);
                 }
 
-                if (probeTriggeredNow && !m_lastProbeState) {
+                // In Pico typed protocol ("type":"dro"), explicit "type":"hit" packets are the sole
+                // authoritative probe-hit trigger to avoid duplicate hit emissions per touch.
+                // Only use rising-edge detection on untyped legacy JSON streams.
+                if (msgType.empty() && probeTriggeredNow && !m_lastProbeState) {
                     emit probeTriggered(pos);
                 }
                 m_lastProbeState = probeTriggeredNow;
@@ -153,11 +209,18 @@ namespace OpenCMM {
     }
 
     void PicoSerialController::onSerialError(QSerialPort::SerialPortError error) {
-        if (error == QSerialPort::ResourceError && m_serial->isOpen()) {
+        const bool isFatal =
+            error == QSerialPort::ResourceError ||
+            error == QSerialPort::ReadError ||
+            error == QSerialPort::WriteError ||
+            error == QSerialPort::DeviceNotFoundError ||
+            error == QSerialPort::PermissionError;
+
+        if (isFatal && m_serial && m_serial->isOpen()) {
+            const QString errStr = m_serial->errorString();
             m_serial->close();
-            emit connectionStatusChanged(false, "Serial port disconnected unexpectedly.");
+            emit connectionStatusChanged(false, "Serial port error: " + errStr);
         }
     }
-    
 
 } // namespace OpenCMM

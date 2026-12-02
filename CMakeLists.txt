@@ -114,6 +114,30 @@ target_link_libraries(dmis_parser_test PRIVATE
 
 add_test(NAME DMIS53ParserValidationTest COMMAND dmis_parser_test --test-dmis)
 
+# MetrologyMath unit test executable
+add_executable(metrology_math_test
+    src/math/MetrologyMath.cpp
+    include/math/MetrologyMath.h
+    src/math/MetrologyMathTest.cpp
+)
+
+target_include_directories(metrology_math_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${OpenCASCADE_INCLUDE_DIR}
+    ${EIGEN3_INCLUDE_DIR}
+)
+
+target_link_libraries(metrology_math_test PRIVATE
+    Eigen3::Eigen
+    ${OpenCASCADE_LIBRARIES}
+)
+
+if(WIN32)
+    target_compile_definitions(metrology_math_test PRIVATE _USE_MATH_DEFINES NOMINMAX)
+endif()
+
+add_test(NAME MetrologyMathValidationTest COMMAND metrology_math_test)
+
 # --- Optional Modular MCP Server Plugin (Disable or omit for ITAR compliance) ---
 option(OPENCMM_BUILD_MCP_PLUGIN "Build optional modular MCP Server plugin DLL" ON)
 

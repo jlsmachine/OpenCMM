@@ -100,13 +100,15 @@ namespace OpenCMM {
         Eigen::Vector3d nearestCadPoint = Eigen::Vector3d::Zero();
         Eigen::Vector3d surfaceNormal = Eigen::Vector3d::UnitZ();
         double signedDeviationMm = 0.0;
-        struct CollisionCheckResult {
-        bool collision = false;
-        bool warningProximity = false;
-        double minDistanceMm = 1e9;
-        std::string message;
     };
+
+    struct ProbeStemGeometry {
+        double tipRadiusMm = 1.5;
+        double stemRadiusMm = 0.0;      // <= 0 disables shank check
+        double stemLengthMm = 0.0;      // <= 0 disables shank check
+        Eigen::Vector3d stemAxisDir = Eigen::Vector3d::UnitZ();
     };
+
     struct CollisionCheckResult {
         bool collision = false;
         bool warningProximity = false;
@@ -128,6 +130,15 @@ namespace OpenCMM {
             ProbeCompMode compMode = ProbeCompMode::External,
             const Eigen::Vector3d* initialAxisHint = nullptr
         );
+
+        static CollisionCheckResult checkProbeCollision(
+            const Eigen::Vector3d& probePosition,
+            const ProbeStemGeometry& probeGeom,
+            const TopoDS_Shape& cadShape,
+            double safetyWarningThresholdMm = 10.0,
+            double collisionThresholdMm = 1.5
+        );
+
         static CollisionCheckResult checkProbeCollision(
             const Eigen::Vector3d& probePosition,
             double probeRadiusMm,

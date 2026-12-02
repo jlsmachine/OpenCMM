@@ -134,7 +134,10 @@ namespace OpenCMM {
         );
 
         // --- 2. Setup UI components with the active theme ---
+        // --- 2. Load Probe Library and Setup UI components ---
         setupUi();
+        loadProbeLibrary();
+        
 
         if (!savedMachinePath.isEmpty() && m_viewport) {
             if (m_viewport->loadMachinePackage(savedMachinePath)) {
@@ -213,6 +216,8 @@ namespace OpenCMM {
     }
 
     void MainWindow::closeEvent(QCloseEvent* event) {
+        stopMcpPlugin();
+
         QSettings settings("JLS Machine", "OpenCMM");
         settings.setValue("geometry", saveGeometry());
         settings.setValue("windowState", saveState());
@@ -232,7 +237,9 @@ namespace OpenCMM {
         QMainWindow::closeEvent(event);
     }
 
-    MainWindow::~MainWindow() = default;
+    MainWindow::~MainWindow() {
+        stopMcpPlugin();
+    }
 
     void MainWindow::setupUi() {
 
@@ -668,6 +675,18 @@ namespace OpenCMM {
             connect(btn, &QPushButton::clicked, this, &MainWindow::onCustomizeRibbonClicked);
             return btn;
         }
+        if (cmdId == "probe_calibrate") {
+            auto* btn = createRibbonButton("🔴", "Calibrate Tip", "#5a32a3", "#8957e5", "#ffffff");
+            btn->setToolTip("Calibrate active probe on Master Ball or open Probe Library (Right-click)");
+            connect(btn, &QPushButton::clicked, this, &MainWindow::onCalibrateProbeClicked);
+            return btn;
+        }
+        if (cmdId == "probe_library") {
+            auto* btn = createRibbonButton("🔧", "Probe Library", "#1e3a8a", "#38bdf8", "#ffffff");
+            btn->setToolTip("Open Stylus & Probe Library Manager to create, edit, and switch probes");
+            connect(btn, &QPushButton::clicked, this, &MainWindow::onManageProbeLibraryClicked);
+            return btn;
+        }
 
         // --- Machine DRO & Point Buffer ---
         if (cmdId == "dro_zero") {
@@ -998,15 +1017,48 @@ namespace OpenCMM {
         connect(startGuidedBtn, &QPushButton::clicked, this, &MainWindow::onStartManualGuidedInspectionClicked);
         layout->addWidget(startGuidedBtn);
 
-        auto* probeGroup = new QGroupBox("ACTIVE PROBE CALIBRATION", m_droContainer);
+        auto* probeGroup = new QGroupBox("ACTIVE PROBE & CALIBRATION", m_droContainer);
         auto* probeLayout = new QVBoxLayout(probeGroup);
         probeLayout->setContentsMargins(6, 6, 6, 6);
         probeLayout->setSpacing(4);
+
+        auto* probeSelectRow = new QHBoxLayout();
+        probeSelectRow->setSpacing(4);
+
+        m_activeProbeDroCombo = new QComboBox(probeGroup);
+        m_activeProbeDroCombo->setToolTip("Select the active CMM stylus tip from your Probe Library");
+        m_activeProbeDroCombo->setStyleSheet(
+            "QComboBox { background-color: #0d0f12; color: #38bdf8; border: 1px solid #3a3f4b; "
+            "border-radius: 3px; padding: 3px 6px; font-size: 11px; font-weight: bold; }"
+            "QComboBox QAbstractItemView { background-color: #181a1f; color: #ffffff; selection-background-color: #2d5a88; }"
+        );
+        connect(m_activeProbeDroCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
+            if (!m_activeProbeDroCombo || idx < 0) return;
+            const QString pid = m_activeProbeDroCombo->itemData(idx).toString();
+            if (!pid.isEmpty() && pid != m_activeProbeId) {
+                setActiveProbeById(pid, true);
+            }
+            });
+        probeSelectRow->addWidget(m_activeProbeDroCombo, 1);
+
+        auto* mgrBtn = new QPushButton("🔧 Library...", probeGroup);
+        mgrBtn->setCursor(Qt::PointingHandCursor);
+        mgrBtn->setToolTip("Open Probe & Stylus Library Manager — Create, edit, and calibrate styli");
+        mgrBtn->setStyleSheet(
+            "QPushButton { background-color: #282c34; color: #e5c07b; border: 1px solid #e5c07b; "
+            "border-radius: 3px; padding: 3px 8px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #3e4451; color: #ffffff; }"
+        );
+        connect(mgrBtn, &QPushButton::clicked, this, &MainWindow::onManageProbeLibraryClicked);
+        probeSelectRow->addWidget(mgrBtn, 0);
+
+        probeLayout->addLayout(probeSelectRow);
 
         m_probeStatusBadge = new QLabel("UNINITIALIZED (Nominal Default)", probeGroup);
         m_probeDiamLabel = new QLabel("Effective Tip Ø: 3.0000 mm", probeGroup);
         m_probeRadLabel = new QLabel("Effective Radius (R_eff): 1.5000 mm", probeGroup);
         m_probeLobingLabel = new QLabel("Sphericity / Lobing: --", probeGroup);
+        m_probeStemInfoLabel = new QLabel("Stem: Ø2.0 x 20.0 mm | Offset: (0, 0, 0)", probeGroup);
 
         const QString probeMetricStyle = m_isDarkMode
             ? "color: #e2e8f0; font-size: 12px; font-weight: bold; font-family: 'Consolas', monospace;"
@@ -1014,13 +1066,17 @@ namespace OpenCMM {
         m_probeDiamLabel->setStyleSheet(probeMetricStyle);
         m_probeRadLabel->setStyleSheet(probeMetricStyle);
         m_probeLobingLabel->setStyleSheet(probeMetricStyle);
+        m_probeStemInfoLabel->setStyleSheet("color: #94a3b8; font-size: 11px; font-family: 'Consolas', monospace;");
 
         probeLayout->addWidget(m_probeStatusBadge);
         probeLayout->addWidget(m_probeDiamLabel);
         probeLayout->addWidget(m_probeRadLabel);
         probeLayout->addWidget(m_probeLobingLabel);
+        probeLayout->addWidget(m_probeStemInfoLabel);
         layout->addWidget(probeGroup);
         layout->addStretch();
+
+        syncProbeSelectors();
 
         scrollArea->setWidget(m_droContainer);
         m_droDock->setWidget(scrollArea);
@@ -1156,48 +1212,51 @@ namespace OpenCMM {
         if (!m_viewport || !m_viewport->hasCadModel()) return;
 
         TopoDS_Shape cadShape = m_viewport->getCombinedCadShape();
+        ProbeStemGeometry probeGeom;
+        probeGeom.tipRadiusMm = m_effectiveProbeRadius;
+        probeGeom.stemRadiusMm = m_activeProbeStemRadiusMm;
+        probeGeom.stemLengthMm = m_activeProbeStemLengthMm;
+        probeGeom.stemAxisDir = Eigen::Vector3d::UnitZ();
+
         CollisionCheckResult colRes = MetrologyMath::checkProbeCollision(
             pos,
-            m_effectiveProbeRadius,
+            probeGeom,
             cadShape,
-            15.0,
-            1.5
+            10.0, // safetyWarningThresholdMm
+            1.5   // collisionThresholdMm
         );
-
-        static bool lastCollisionState = false;
-        static bool lastWarningState = false;
 
         if (colRes.collision) {
             if (m_dmisPlaybackTimer && m_dmisPlaybackTimer->isActive()) {
                 stopDmisAutoRun();
             }
-            playSolveChime(false);
             m_viewport->setProbeCollisionState(true, false);
             statusBar()->setStyleSheet("background-color: #b91c1c; color: white; font-weight: bold;");
             statusBar()->showMessage(QString::fromStdString(colRes.message));
 
-            if (!lastCollisionState) {
+            if (!m_lastCollisionState) {
+                playSolveChime(false);
                 logCollisionEvent(colRes.message, true, false);
-                lastCollisionState = true;
+                m_lastCollisionState = true;
             }
         }
         else if (colRes.warningProximity) {
-            lastCollisionState = false;
+            m_lastCollisionState = false;
             m_viewport->setProbeCollisionState(false, true);
             statusBar()->setStyleSheet("background-color: #d97706; color: white; font-weight: bold;");
             statusBar()->showMessage(QString::fromStdString(colRes.message));
 
-            if (!lastWarningState) {
+            if (!m_lastWarningState) {
                 logCollisionEvent(colRes.message, false, true);
-                lastWarningState = true;
+                m_lastWarningState = true;
             }
         }
         else {
-            if (lastCollisionState || lastWarningState) {
+            if (m_lastCollisionState || m_lastWarningState) {
                 logCollisionEvent("Probe returned to safe clearance zone.", false, false);
             }
-            lastCollisionState = false;
-            lastWarningState = false;
+            m_lastCollisionState = false;
+            m_lastWarningState = false;
             m_viewport->setProbeCollisionState(false, false);
             statusBar()->setStyleSheet(m_isDarkMode
                 ? "background-color: #007acc; color: white; font-weight: bold;"
@@ -1439,6 +1498,10 @@ namespace OpenCMM {
     }
 
     void MainWindow::updateProbeStatusDisplay() {
+        if (!m_probeStatusBadge || !m_probeDiamLabel || !m_probeRadLabel || !m_probeLobingLabel) {
+            return;
+        }
+
         const int decimals = (m_unitSystem == UnitSystem::Millimeters) ? 4 : 5;
         const QString unitStr = (m_unitSystem == UnitSystem::Millimeters) ? " mm" : " in";
 
@@ -1462,6 +1525,20 @@ namespace OpenCMM {
         if (m_probeDiamLabel) m_probeDiamLabel->setStyleSheet(probeMetricStyle);
         if (m_probeRadLabel) m_probeRadLabel->setStyleSheet(probeMetricStyle);
         if (m_probeLobingLabel) m_probeLobingLabel->setStyleSheet(probeMetricStyle);
+
+        if (m_probeStemInfoLabel) {
+            const StylusProbeDef* ap = findProbeById(m_activeProbeId);
+            if (ap) {
+                m_probeStemInfoLabel->setText(QString("T%1 Stem: Ø%2x%3%4 | dXYZ:(%5,%6,%7)")
+                    .arg(ap->toolNumber)
+                    .arg(toDisplayUnit(ap->stemDiameterMm, m_unitSystem), 0, 'f', 1)
+                    .arg(toDisplayUnit(ap->stemLengthMm, m_unitSystem), 0, 'f', 1)
+                    .arg(unitStr)
+                    .arg(toDisplayUnit(ap->tipOffsetMm.x(), m_unitSystem), 0, 'f', 2)
+                    .arg(toDisplayUnit(ap->tipOffsetMm.y(), m_unitSystem), 0, 'f', 2)
+                    .arg(toDisplayUnit(ap->tipOffsetMm.z(), m_unitSystem), 0, 'f', 2));
+            }
+        }
     }
 
     void MainWindow::onConnectionChanged(bool connected, const QString& message) {
@@ -1780,6 +1857,18 @@ namespace OpenCMM {
         datumCombo->addItem("Secondary Datum B (Rotate +X)", "B");
         datumCombo->addItem("Tertiary Datum C (Origin)", "C");
 
+        auto* probeCombo = new QComboBox(&dlg);
+        int activeProbeIdx = 0;
+        for (size_t i = 0; i < m_probeLibrary.size(); ++i) {
+            const auto& p = m_probeLibrary[i];
+            probeCombo->addItem(
+                QString("%1 (R_eff: %2 mm)").arg(p.name).arg(p.effectiveRadiusMm, 0, 'f', 4),
+                p.id
+            );
+            if (p.id == m_activeProbeId) activeProbeIdx = static_cast<int>(i);
+        }
+        probeCombo->setCurrentIndex(activeProbeIdx);
+
         auto makeCoordSpin = [&](double valMm) {
             auto* s = new QDoubleSpinBox(&dlg);
             s->setRange(-10000.0, 10000.0);
@@ -1885,6 +1974,7 @@ namespace OpenCMM {
         form->addRow("Feature Type:", typeCombo);
         form->addRow("Boundary Subtype:", boundCombo);
         form->addRow("Assign Datum:", datumCombo);
+        form->addRow("Stylus / Probe:", probeCombo);
         form->addRow("Nominal Center X:", nomXSpin);
         form->addRow("Nominal Center Y:", nomYSpin);
         form->addRow("Nominal Center Z:", nomZSpin);
@@ -1918,6 +2008,13 @@ namespace OpenCMM {
         df.featureType = typeCombo->currentData().toString().toStdString();
         df.boundarySub = boundCombo->currentData().toString().toStdString();
         df.datumLetter = datumCombo->currentData().toString().toStdString();
+
+        const QString chosenProbeId = probeCombo->currentData().toString();
+        if (!chosenProbeId.isEmpty()) {
+            m_plannedFeatureProbeIds[df.refId] = chosenProbeId;
+            setActiveProbeById(chosenProbeId, false);
+        }
+
         df.nomX = nomXSpin->value() * toMm;
         df.nomY = nomYSpin->value() * toMm;
         df.nomZ = nomZSpin->value() * toMm;
@@ -2349,6 +2446,27 @@ namespace OpenCMM {
 
         m_activeDmisFeatureIdx = featureIndex;
         const auto& df = m_dmisProgram.features[featureIndex];
+        if (m_plannedFeatureProbeIds.count(df.refId)) {
+            const QString reqProbeId = m_plannedFeatureProbeIds[df.refId];
+            if (!reqProbeId.isEmpty() && reqProbeId != m_activeProbeId) {
+                if (const StylusProbeDef* rp = findProbeById(reqProbeId)) {
+                    if (!m_dmisPlaybackTimer || !m_dmisPlaybackTimer->isActive()) {
+                        QMessageBox::information(
+                            this,
+                            "Tool / Stylus Change Required",
+                            QString("Feature '%1' requires stylus:\n\n"
+                                "  • %2 (Tool #%3, Tip Ø%4 mm)\n\n"
+                                "Please mount this stylus on the CMM probe head before continuing.")
+                            .arg(QString::fromStdString(df.label))
+                            .arg(rp->name)
+                            .arg(rp->toolNumber)
+                            .arg(rp->nominalTipDiameterMm, 0, 'f', 2)
+                        );
+                    }
+                    setActiveProbeById(reqProbeId, true);
+                }
+            }
+        }
         m_activeDmisTreeItem = (featureIndex < static_cast<int>(m_plannedDmisTreeItems.size()))
             ? m_plannedDmisTreeItems[featureIndex] : nullptr;
         m_activeDmisFeatureName = QString("%1 (%2)")
@@ -2782,12 +2900,23 @@ namespace OpenCMM {
             << "MODE/PROG, MAN\n"
             << "SNSTYP/INDEX, 1, " << QString::number(m_effectiveProbeRadius * 2.0, 'f', 4) << "\n"
             << "CLEARP/ZPLUS, " << QString::number(zClearMm, 'f', 4) << "\n\n";
+        for (const auto& p : m_probeLibrary) {
+            dmis << "S(" << p.id << ") = SNSDEF/PROBE, INDEX, POL, 0.0, 0.0, "
+                << QString::number(p.tipOffsetMm.x(), 'f', 4) << ", "
+                << QString::number(p.tipOffsetMm.y(), 'f', 4) << ", "
+                << QString::number(-p.stemLengthMm + p.tipOffsetMm.z(), 'f', 4) << ", "
+                << QString::number(p.effectiveRadiusMm * 2.0, 'f', 4) << ", "
+                << QString::number(p.stemLengthMm, 'f', 2) << "\n";
+        }
+        dmis << "SNSLCT/S(" << m_activeProbeId << ")\n\n";
 
+        std::set<std::string> solvedRefIds;
         for (const auto& mf : m_solvedFeatures) {
             const QString rawLabel = QString("FEAT_%1").arg(mf.id);
             const QString qpidUuid = m_featureRefIds.count(mf.id) && !m_featureRefIds[mf.id].isEmpty()
                 ? m_featureRefIds[mf.id]
                 : QString("10000000-0000-4000-8000-%1").arg(mf.id, 12, 10, QChar('0'));
+            solvedRefIds.insert(qpidUuid.toStdString());
 
             dmis << "$$ =========================================================\n"
                 << "$$ Feature: " << QString::fromStdString(mf.name) << "\n"
@@ -2812,11 +2941,35 @@ namespace OpenCMM {
                     << QString::number(mf.primaryVector.z(), 'f', 5) << ", "
                     << QString::number(mf.diameter, 'f', 4) << "\n";
             }
+            else if (mf.kind == FeatureKind::Cylinder3D) {
+                dmis << "F(" << rawLabel << ") = FEAT/CYLNDR, INNER, CART, "
+                    << QString::number(mf.location.x(), 'f', 4) << ", "
+                    << QString::number(mf.location.y(), 'f', 4) << ", "
+                    << QString::number(mf.location.z(), 'f', 4) << ", "
+                    << QString::number(mf.primaryVector.x(), 'f', 5) << ", "
+                    << QString::number(mf.primaryVector.y(), 'f', 5) << ", "
+                    << QString::number(mf.primaryVector.z(), 'f', 5) << ", "
+                    << QString::number(mf.diameter, 'f', 4) << "\n";
+            }
             else if (mf.kind == FeatureKind::Sphere3D) {
                 dmis << "F(" << rawLabel << ") = FEAT/SPHERE, OUTER, CART, "
                     << QString::number(mf.location.x(), 'f', 4) << ", "
                     << QString::number(mf.location.y(), 'f', 4) << ", "
                     << QString::number(mf.location.z(), 'f', 4) << ", "
+                    << QString::number(mf.diameter, 'f', 4) << "\n";
+            }
+            else if (mf.kind == FeatureKind::Slot2D) {
+                dmis << "F(" << rawLabel << ") = FEAT/CPARLN, INNER, CART, "
+                    << QString::number(mf.location.x(), 'f', 4) << ", "
+                    << QString::number(mf.location.y(), 'f', 4) << ", "
+                    << QString::number(mf.location.z(), 'f', 4) << ", "
+                    << QString::number(mf.primaryVector.x(), 'f', 5) << ", "
+                    << QString::number(mf.primaryVector.y(), 'f', 5) << ", "
+                    << QString::number(mf.primaryVector.z(), 'f', 5) << ", "
+                    << QString::number(mf.secondaryVector.x(), 'f', 5) << ", "
+                    << QString::number(mf.secondaryVector.y(), 'f', 5) << ", "
+                    << QString::number(mf.secondaryVector.z(), 'f', 5) << ", "
+                    << QString::number(mf.length, 'f', 4) << ", "
                     << QString::number(mf.diameter, 'f', 4) << "\n";
             }
             else if (mf.kind == FeatureKind::Line2D) {
@@ -2835,7 +2988,9 @@ namespace OpenCMM {
             const auto& pts = m_featureDmisHits[mf.id];
             const QString dmisMeasType = (mf.kind == FeatureKind::Plane3D) ? "PLANE"
                 : (mf.kind == FeatureKind::Circle2D ? "CIRCLE"
-                    : (mf.kind == FeatureKind::Sphere3D ? "SPHERE" : "LINE"));
+                    : (mf.kind == FeatureKind::Cylinder3D ? "CYLNDR"
+                        : (mf.kind == FeatureKind::Sphere3D ? "SPHERE"
+                            : (mf.kind == FeatureKind::Slot2D ? "CPARLN" : "LINE"))));
 
             dmis << "MEAS/" << dmisMeasType << ", F(" << rawLabel << "), " << pts.size() << "\n";
             for (const auto& pt : pts) {
@@ -2856,9 +3011,15 @@ namespace OpenCMM {
             dmis << "\n";
         }
 
-        const size_t startPlannedIdx = m_solvedFeatures.size();
-        for (size_t i = startPlannedIdx; i < m_dmisProgram.features.size(); ++i) {
+        for (size_t i = 0; i < m_dmisProgram.features.size(); ++i) {
             const auto& df = m_dmisProgram.features[i];
+            if (!df.refId.empty() && solvedRefIds.count(df.refId)) {
+                continue;
+            }
+            if (i < m_plannedDmisTreeItems.size() && m_plannedDmisTreeItems[i] &&
+                m_plannedDmisTreeItems[i]->data(0, ROLE_FEATURE_ID).isValid()) {
+                continue;
+            }
             const QString rawLabel = QString::fromStdString(df.label);
             const QString qpidUuid = df.refId.empty()
                 ? QString("10000000-0000-4000-8000-%1").arg(i + 1, 12, 10, QChar('0'))
@@ -3063,9 +3224,15 @@ namespace OpenCMM {
             QPdfWriter pdfWriter(filePath);
             pdfWriter.setPageSize(QPageSize(QPageSize::A4));
             pdfWriter.setPageOrientation(QPageLayout::Portrait);
+            pdfWriter.setResolution(2540); // 100 dots/mm -> A4 is 21000 x 29700
+            pdfWriter.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
             pdfWriter.setTitle("JLS Machine LLC — Inspection Certificate");
 
             QPainter painter(&pdfWriter);
+            if (!painter.isActive()) {
+                QMessageBox::critical(this, "Export Error", "Could not initialize PDF writer at: " + filePath);
+                return;
+            }
             int yPos = 1200;
             const int leftMargin = 1000;
 
@@ -3103,7 +3270,9 @@ namespace OpenCMM {
                 }
 
                 const QString statusTxt = top->text(4);
-                const QColor statusCol = statusTxt.contains("FAIL") ? QColor(185, 28, 28) : QColor(21, 128, 61);
+                const QColor statusCol = statusTxt.contains("FAIL")
+                    ? QColor(185, 28, 28)
+                    : (statusTxt.contains("PASS") ? QColor(21, 128, 61) : QColor(71, 85, 105));
 
                 painter.setPen(QColor(15, 23, 42));
                 painter.drawText(leftMargin + 100, yPos, top->text(0));
@@ -3148,6 +3317,9 @@ namespace OpenCMM {
                 QTreeWidgetItem* top = m_featureTree->topLevelItem(i);
                 if (top == m_activePointsGroup) continue;
 
+                const QString statusTxt = top->text(4).trimmed();
+                if (statusTxt.contains("PLANNED") || statusTxt.contains("SKIPPED")) continue;
+
                 const int featId = top->data(0, ROLE_FEATURE_ID).isValid() ? top->data(0, ROLE_FEATURE_ID).toInt() : i;
                 InspectionResultItem item;
                 item.featureName = top->text(0);
@@ -3160,7 +3332,7 @@ namespace OpenCMM {
                 item.actualMm = top->data(0, ROLE_ACTUAL_MM).isValid() ? top->data(0, ROLE_ACTUAL_MM).toDouble() : 0.0;
                 item.plusTolMm = top->data(0, ROLE_PLUS_TOL_MM).isValid() ? top->data(0, ROLE_PLUS_TOL_MM).toDouble() : m_defaultTolMm;
                 item.minusTolMm = top->data(0, ROLE_MINUS_TOL_MM).isValid() ? top->data(0, ROLE_MINUS_TOL_MM).toDouble() : m_defaultTolMm;
-                item.passed = !top->text(4).contains("FAIL");
+                item.passed = statusTxt.contains("PASS");
 
                 qifItems.push_back(item);
             }
@@ -3352,6 +3524,30 @@ namespace OpenCMM {
         m_certifiedBallDiameterMm = wizard.getCertifiedBallDiameter();
         m_isProbeCalibrated = true;
 
+        if (StylusProbeDef* activeP = findProbeByIdMutable(m_activeProbeId)) {
+            activeP->effectiveRadiusMm = m_effectiveProbeRadius;
+            activeP->sphericityLobingMm = m_lastProbeLobingMm;
+            activeP->isCalibrated = true;
+            activeP->lastCalibratedDate = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
+
+            // Compute Master Ball center to track relative tip offsets across tools
+            SphereFitResult sphFit = MetrologyMath::fitSphereLeastSquares(
+                m_recordedHits, m_effectiveProbeRadius, ProbeCompMode::External);
+            if (sphFit.success) {
+                if (activeP->toolNumber == 1 || !m_hasReferenceMasterBallCenter) {
+                    m_referenceMasterBallCenterMm = sphFit.center;
+                    m_hasReferenceMasterBallCenter = true;
+                    activeP->tipOffsetMm = Eigen::Vector3d::Zero();
+                }
+                else {
+                    activeP->tipOffsetMm = sphFit.center - m_referenceMasterBallCenterMm;
+                    m_activeProbeOffsetMm = activeP->tipOffsetMm;
+                }
+            }
+            saveProbeLibrary();
+            syncProbeSelectors();
+        }
+
         updateProbeStatusDisplay();
         playSolveChime(m_lastProbeLobingMm <= m_defaultTolMm);
         finishFeatureBuffer();
@@ -3367,57 +3563,35 @@ namespace OpenCMM {
             return;
         }
 
-        PlaneFitResult res;
+        Eigen::Vector3d avgPos = Eigen::Vector3d::Zero();
+        for (const auto& p : m_recordedHits) avgPos += p;
+        avgPos /= static_cast<double>(m_recordedHits.size());
 
-        // If we have an armed CAD plane nominal, use it directly to guarantee zero singularities!
-        if (m_hasArmedCadNominal && m_armedCadDiameterMm <= 0.0) {
-            res.success = true;
-            res.centroid = m_armedCadLocationMm;
-            res.normal = m_armedCadNormalMm;
-            res.flatness = 0.0001;
-        }
-        else {
-            Eigen::Vector3d avgPos = Eigen::Vector3d::Zero();
-            for (const auto& p : m_recordedHits) avgPos += p;
-            avgPos /= static_cast<double>(m_recordedHits.size());
-
-            Eigen::Vector3d refPt = avgPos + Eigen::Vector3d(0.0, 0.0, 25.0);
-            if (!m_recordedDmisHits.empty()) {
-                Eigen::Vector3d avgNorm = Eigen::Vector3d::Zero();
-                for (const auto& dh : m_recordedDmisHits) avgNorm += dh.normalVec;
-                if (avgNorm.norm() > 1e-6) {
-                    refPt = avgPos + avgNorm.normalized() * 25.0;
-                }
+        Eigen::Vector3d refPt = avgPos + Eigen::Vector3d(0.0, 0.0, 25.0);
+        if (!m_recordedDmisHits.empty()) {
+            Eigen::Vector3d avgNorm = Eigen::Vector3d::Zero();
+            for (const auto& dh : m_recordedDmisHits) avgNorm += dh.normalVec;
+            if (avgNorm.norm() > 1e-6) {
+                refPt = avgPos + avgNorm.normalized() * 25.0;
             }
-
-            PlaneFitResult res = MetrologyMath::fitPlaneLeastSquares(
-                m_recordedHits,
-                m_effectiveProbeRadius,
-                currentCompMode(),
-                &refPt
-            );
-
-            // Fallback to armed CAD plane only if the sampled points were singular/collinear
-            if (!res.success && m_hasArmedCadNominal && m_armedCadDiameterMm <= 0.0) {
-                res.success = true;
-                res.centroid = m_armedCadLocationMm;
-                res.normal = m_armedCadNormalMm;
-                res.flatness = 0.0001;
-            }
-
-            res = MetrologyMath::fitPlaneLeastSquares(
-                m_recordedHits,
-                m_effectiveProbeRadius,
-                currentCompMode(),
-                &refPt
-            );
         }
+        else if (m_hasArmedCadNominal && m_armedCadNormalMm.norm() > 1e-6) {
+            refPt = avgPos + m_armedCadNormalMm.normalized() * 25.0;
+        }
+
+        PlaneFitResult res = MetrologyMath::fitPlaneLeastSquares(
+            m_recordedHits,
+            m_effectiveProbeRadius,
+            currentCompMode(),
+            &refPt
+        );
 
         if (!res.success) {
             playSolveChime(false);
             QMessageBox::critical(this, "Fit Failed", "Singular point distribution — could not solve 3D Plane.");
             return;
         }
+        m_hasArmedCadNominal = false;
 
         m_lastFittedPlaneFrame = WorkplaneFrame::fromPlane(res.centroid, res.normal);
         m_hasCustomPlane = true;
@@ -4448,18 +4622,13 @@ namespace OpenCMM {
         if (!selectedAction) return;
 
         if (selectedAction == gdtAction) {
+            m_featureTree->setCurrentItem(topItem);
             onEvaluateGdtCalloutClicked();
             return;
         }
 
-
-        //QAction* deleteAction = contextMenu.addAction("🗑 Delete Feature");
-
-        //QAction* selectedAction = contextMenu.exec(m_featureTree->mapToGlobal(pos));
-        if (!selectedAction) return;
-
         if (selectedAction == deleteAction) {
-            onDeleteSelectedFeature();
+            deleteFeatureTreeItem(topItem);
         }
         else if (topItem && topItem->data(0, ROLE_FEATURE_ID).isValid()) {
             const int fId = topItem->data(0, ROLE_FEATURE_ID).toInt();
@@ -4477,8 +4646,30 @@ namespace OpenCMM {
         while (topItem->parent() != nullptr && topItem->parent() != m_activePointsGroup) {
             topItem = topItem->parent();
         }
+        deleteFeatureTreeItem(topItem);
+    }
 
-        if (topItem == m_activePointsGroup) return;
+    void MainWindow::deleteFeatureTreeItem(QTreeWidgetItem* topItem) {
+        if (!topItem || topItem == m_activePointsGroup) return;
+
+        // Clear any DMIS tree-item tracking pointers before deleting the item (prevents UAF)
+        if (m_activeDmisTreeItem == topItem) {
+            m_activeDmisTreeItem = nullptr;
+            m_activeDmisFeatureName.clear();
+            m_activeDmisRefId.clear();
+            m_activeDmisFeatureIdx = -1;
+            if (m_dmisPlaybackTimer && m_dmisPlaybackTimer->isActive()) {
+                stopDmisAutoRun();
+            }
+            if (m_viewport) {
+                m_viewport->clearProgramTargetMarkers();
+            }
+        }
+        for (auto*& plannedItem : m_plannedDmisTreeItems) {
+            if (plannedItem == topItem) {
+                plannedItem = nullptr;
+            }
+        }
 
         if (topItem->data(0, ROLE_FEATURE_ID).isValid()) {
             const int featureId = topItem->data(0, ROLE_FEATURE_ID).toInt();
@@ -4490,7 +4681,29 @@ namespace OpenCMM {
                 m_solvedFeatures.erase(it, m_solvedFeatures.end());
             }
 
+            m_featureDmisHits.erase(featureId);
+            m_featureRefIds.erase(featureId);
+            m_featureDatumLetters.erase(featureId);
+            m_solvedFeatureProbeIds.erase(featureId);
+
+            bool datumChanged = false;
+            if (m_datumAFeatureId == featureId) { m_datumAFeatureId = -1; datumChanged = true; }
+            if (m_datumBFeatureId == featureId) { m_datumBFeatureId = -1; datumChanged = true; }
+            if (m_datumCFeatureId == featureId) { m_datumCFeatureId = -1; datumChanged = true; }
+            if (datumChanged) {
+                m_isPartAligned = false;
+                m_pcsMatrix.setIdentity();
+                if (m_viewport) m_viewport->clearPcsTriadVisual();
+                if (m_alignStatusBtn) {
+                    m_alignStatusBtn->setText("MCS (Machine)");
+                    m_alignStatusBtn->setStyleSheet(
+                        "QPushButton { background-color: #21252b; color: #abb2bf; font-weight: bold; "
+                        "border: 1px solid #3e4451; border-radius: 3px; padding: 2px 8px; }");
+                }
+            }
+
             if (m_viewport) {
+                m_viewport->removeFittedFeature(featureId);
                 m_viewport->highlightFittedFeature(-1);
             }
         }
@@ -4566,19 +4779,34 @@ namespace OpenCMM {
     void MainWindow::onThemeToggled(bool dark) {
         m_isDarkMode = dark;
 
+        if (qApp) {
+            qApp->setStyleSheet(dark
+                ? "QToolTip { background-color: #1e293b; color: #f8fafc; border: 1px solid #61afef; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }"
+                : "QToolTip { background-color: #ffffff; color: #0f172a; border: 1px solid #0284c7; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }");
+        }
+
         if (dark) {
             setStyleSheet(
-                "QMainWindow { background-color: #1e2227; color: #e0e0e0; }"
+                "QMainWindow, QDialog { background-color: #1e2227; color: #e2e8f0; }"
+                "QDialog QLabel, QDialog QCheckBox { color: #e2e8f0; }"
                 "QDockWidget { color: #ffffff; font-weight: bold; }"
                 "QDockWidget::title { background: #282c34; padding: 6px; border: 1px solid #3a3f4b; }"
                 "QGroupBox { border: 1px solid #3a3f4b; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #abb2bf; font-weight: bold; }"
                 "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }"
+                "QDialog QGroupBox { background-color: #181a1f; border: 1px solid #3a3f4b; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #61afef; font-weight: bold; }"
+                "QDialog QTreeWidget, QDialog QListWidget { background-color: #181a1f; color: #e2e8f0; border: 1px solid #3a3f4b; border-radius: 4px; }"
+                "QDialog QTreeWidget::item:hover, QDialog QListWidget::item:hover { background-color: #282c34; }"
+                "QDialog QTreeWidget::item:selected, QDialog QListWidget::item:selected { background-color: #2d5a88; color: #ffffff; }"
+                "QDialog QHeaderView::section { background-color: #282c34; color: #abb2bf; padding: 4px 6px; border: 1px solid #3a3f4b; font-weight: bold; }"
+                "QDialog QLineEdit, QDialog QSpinBox, QDialog QDoubleSpinBox, QDialog QComboBox, QDialog QKeySequenceEdit { "
+                "  background-color: #0d0f12; color: #ffffff; border: 1px solid #3a3f4b; border-radius: 3px; padding: 4px 6px; font-weight: bold; }"
+                "QDialog QComboBox QAbstractItemView { background-color: #181a1f; color: #ffffff; selection-background-color: #2d5a88; }"
+                "QDialog QLineEdit:focus, QDialog QSpinBox:focus, QDialog QDoubleSpinBox:focus, QDialog QComboBox:focus { border: 1px solid #61afef; }"
+                "QDialog QPushButton { background-color: #282c34; color: #e2e8f0; border: 1px solid #3a3f4b; border-radius: 4px; padding: 5px 12px; font-weight: bold; }"
+                "QDialog QPushButton:hover { background-color: #3e4451; border: 1px solid #61afef; color: #ffffff; }"
+                "QDialog QPushButton:pressed { background-color: #181a1f; }"
             );
-            if (qApp) {
-                qApp->setStyleSheet(dark
-                    ? "QToolTip { background-color: #1e293b; color: #f8fafc; border: 1px solid #61afef; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }"
-                    : "QToolTip { background-color: #ffffff; color: #0f172a; border: 1px solid #0284c7; border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }");
-            }
+
             if (m_droContainer) m_droContainer->setStyleSheet("background-color: #181a1f;");
             if (m_treeContainer) m_treeContainer->setStyleSheet("background-color: #181a1f;");
             if (m_collisionContainer) m_collisionContainer->setStyleSheet("background-color: #181a1f;");
@@ -4623,16 +4851,29 @@ namespace OpenCMM {
                 m_viewport->setTheme(true);
             }
 
+            updateProbeStatusDisplay();
             statusBar()->setStyleSheet("background-color: #007acc; color: white; font-weight: bold;");
             statusBar()->showMessage("Switched to Dark Metrology Theme.");
         }
         else {
             setStyleSheet(
-                "QMainWindow { background-color: #f1f5f9; color: #1e293b; }"
+                "QMainWindow, QDialog { background-color: #f1f5f9; color: #1e293b; }"
+                "QDialog QLabel, QDialog QCheckBox { color: #1e293b; }"
                 "QDockWidget { color: #1e293b; font-weight: bold; }"
                 "QDockWidget::title { background: #cbd5e1; padding: 6px; border: 1px solid #94a3b8; }"
                 "QGroupBox { border: 1px solid #cbd5e1; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #334155; font-weight: bold; }"
                 "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }"
+                "QDialog QGroupBox { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #0284c7; font-weight: bold; }"
+                "QDialog QTreeWidget, QDialog QListWidget { background-color: #ffffff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 4px; }"
+                "QDialog QTreeWidget::item:selected, QDialog QListWidget::item:selected { background-color: #0284c7; color: #ffffff; }"
+                "QDialog QHeaderView::section { background-color: #e2e8f0; color: #334155; padding: 4px 6px; border: 1px solid #cbd5e1; font-weight: bold; }"
+                "QDialog QLineEdit, QDialog QSpinBox, QDialog QDoubleSpinBox, QDialog QComboBox, QDialog QKeySequenceEdit { "
+                "  background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 3px; padding: 4px 6px; font-weight: bold; }"
+                "QDialog QComboBox QAbstractItemView { background-color: #ffffff; color: #0f172a; selection-background-color: #bae6fd; }"
+                "QDialog QLineEdit:focus, QDialog QSpinBox:focus, QDialog QDoubleSpinBox:focus, QDialog QComboBox:focus { border: 1px solid #0284c7; }"
+                "QDialog QPushButton { background-color: #ffffff; color: #334155; border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px 12px; font-weight: bold; }"
+                "QDialog QPushButton:hover { background-color: #e2e8f0; border: 1px solid #0284c7; color: #0f172a; }"
+                "QDialog QPushButton:pressed { background-color: #cbd5e1; }"
             );
 
             if (m_droContainer) m_droContainer->setStyleSheet("background-color: #f8fafc;");
@@ -4675,9 +4916,11 @@ namespace OpenCMM {
             }
 
             if (m_viewport) {
+                m_viewport->setBackgroundColor(false);
                 m_viewport->setTheme(false);
             }
 
+            updateProbeStatusDisplay();
             statusBar()->setStyleSheet("background-color: #0284c7; color: white; font-weight: bold;");
             statusBar()->showMessage("Switched to Light Inspection Theme.");
         }
@@ -5100,14 +5343,29 @@ namespace OpenCMM {
             Eigen::Vector3d surfNorm(pt.i, pt.j, pt.k);
             if (surfNorm.norm() > 1e-9) surfNorm.normalize();
 
-            // Check standoff approach position for proximity or collision
-            Eigen::Vector3d standoffPos = surfPt + surfNorm * (m_effectiveProbeRadius + 18.0);
+            double featProbeRad = m_effectiveProbeRadius;
+            double featStemLen = m_activeProbeStemLengthMm;
+            double featStemRad = m_activeProbeStemRadiusMm;
+            if (m_plannedFeatureProbeIds.count(df.refId)) {
+                if (const StylusProbeDef* sp = findProbeById(m_plannedFeatureProbeIds[df.refId])) {
+                    featProbeRad = sp->effectiveRadiusMm;
+                    featStemLen = sp->stemLengthMm;
+                    featStemRad = sp->stemDiameterMm * 0.5;
+                }
+            }
+            Eigen::Vector3d standoffPos = surfPt + surfNorm * (featProbeRad + 18.0);
+            ProbeStemGeometry preflightGeom;
+            preflightGeom.tipRadiusMm = featProbeRad;
+            preflightGeom.stemRadiusMm = featStemRad;
+            preflightGeom.stemLengthMm = featStemLen;
+            preflightGeom.stemAxisDir = Eigen::Vector3d::UnitZ();
+
             CollisionCheckResult check = MetrologyMath::checkProbeCollision(
                 standoffPos,
-                m_effectiveProbeRadius,
+                preflightGeom,
                 cadShape,
-                10.0,
-                1.5
+                10.0, // safetyWarningThresholdMm
+                1.5   // collisionThresholdMm
             );
 
             if (check.collision || check.warningProximity) {
@@ -5175,12 +5433,27 @@ namespace OpenCMM {
                     return;
                 }
             }
+            m_mcpPlugin = nullptr;
             delete m_mcpPluginLoader;
             m_mcpPluginLoader = nullptr;
         }
 
         // If opencmm_mcp.dll is not installed, OpenCMM runs in strict ITAR / offline mode
         logCollisionEvent("ITAR Compliance Mode: MCP Server plugin not installed (Zero external AI endpoints).", false, false);
+    }
+
+    void MainWindow::stopMcpPlugin() {
+        if (m_mcpPlugin) {
+            if (m_mcpPlugin->isRunning()) {
+                m_mcpPlugin->stopServer();
+            }
+            m_mcpPlugin = nullptr;
+        }
+        if (m_mcpPluginLoader) {
+            m_mcpPluginLoader->unload();
+            delete m_mcpPluginLoader;
+            m_mcpPluginLoader = nullptr;
+        }
     }
 
     QJsonObject MainWindow::getMachineStatusJson() {
@@ -5824,6 +6097,9 @@ namespace OpenCMM {
                 QTreeWidgetItem* top = m_featureTree->topLevelItem(i);
                 if (top == m_activePointsGroup) continue;
 
+                const QString statusTxt = top->text(4).trimmed();
+                if (statusTxt.contains("PLANNED") || statusTxt.contains("SKIPPED")) continue;
+
                 const int featId = top->data(0, ROLE_FEATURE_ID).isValid() ? top->data(0, ROLE_FEATURE_ID).toInt() : i;
                 InspectionResultItem item;
                 item.featureName = top->text(0);
@@ -5836,7 +6112,7 @@ namespace OpenCMM {
                 item.actualMm = top->data(0, ROLE_ACTUAL_MM).isValid() ? top->data(0, ROLE_ACTUAL_MM).toDouble() : 0.0;
                 item.plusTolMm = top->data(0, ROLE_PLUS_TOL_MM).isValid() ? top->data(0, ROLE_PLUS_TOL_MM).toDouble() : m_defaultTolMm;
                 item.minusTolMm = top->data(0, ROLE_MINUS_TOL_MM).isValid() ? top->data(0, ROLE_MINUS_TOL_MM).toDouble() : m_defaultTolMm;
-                item.passed = !top->text(4).contains("FAIL");
+                item.passed = statusTxt.contains("PASS");
                 qifItems.push_back(item);
             }
 
@@ -5845,7 +6121,7 @@ namespace OpenCMM {
             }
         }
         // --- 3. PDF Inspection Certificate Export (.pdf) ---
-        if (fmt == "pdf") {
+        else if (fmt == "pdf") {
             const QString templateStyle = params.value("templateStyle").toString("standard").trimmed().toLower();
             const QString customerName = params.value("customerName").toString("AeroCorp Industries").trimmed();
             const QString poNumber = params.value("poNumber").toString("PO-48920").trimmed();
@@ -5855,6 +6131,8 @@ namespace OpenCMM {
             QPdfWriter pdfWriter(absPath);
             pdfWriter.setPageSize(QPageSize(QPageSize::A4));
             pdfWriter.setPageOrientation(QPageLayout::Portrait);
+            pdfWriter.setResolution(2540); // 100 dots/mm -> A4 is 21000 x 29700
+            pdfWriter.setPageMargins(QMarginsF(0, 0, 0, 0), QPageLayout::Millimeter);
             pdfWriter.setTitle("JLS Machine LLC — Inspection Certificate");
 
             QPainter painter(&pdfWriter);
@@ -5933,7 +6211,9 @@ namespace OpenCMM {
                 altRow = !altRow;
 
                 const QString statusTxt = top->text(4);
-                const QColor statusCol = statusTxt.contains("FAIL") ? QColor(185, 28, 28) : QColor(21, 128, 61);
+                const QColor statusCol = statusTxt.contains("FAIL")
+                    ? QColor(185, 28, 28)
+                    : (statusTxt.contains("PASS") ? QColor(21, 128, 61) : QColor(71, 85, 105));
 
                 painter.setPen(QColor(15, 23, 42));
                 painter.drawText(leftMargin + 150, yPos + 200, top->text(0));
@@ -5982,14 +6262,20 @@ namespace OpenCMM {
             QTextStream out(&file);
 
             if (fmt == "csv") {
+                auto csvCell = [](QString s) {
+                    s.replace("\"", "\"\"");
+                    return "\"" + s + "\"";
+                };
                 out << "Feature / Parameter,Nominal,Actual,Tolerance,Deviation / Status\n";
                 for (int i = 0; i < m_featureTree->topLevelItemCount(); ++i) {
                     QTreeWidgetItem* top = m_featureTree->topLevelItem(i);
                     if (top == m_activePointsGroup) continue;
-                    out << "\"" << top->text(0) << "\",\"" << top->text(1) << "\",\"" << top->text(2) << "\",\"" << top->text(3) << "\",\"" << top->text(4) << "\"\n";
+                    out << csvCell(top->text(0)) << "," << csvCell(top->text(1)) << "," << csvCell(top->text(2))
+                        << "," << csvCell(top->text(3)) << "," << csvCell(top->text(4)) << "\n";
                     for (int c = 0; c < top->childCount(); ++c) {
                         QTreeWidgetItem* child = top->child(c);
-                        out << "  \"" << child->text(0) << "\",\"" << child->text(1) << "\",\"" << child->text(2) << "\",\"" << child->text(3) << "\",\"" << child->text(4) << "\"\n";
+                        out << csvCell("  " + child->text(0)) << "," << csvCell(child->text(1)) << "," << csvCell(child->text(2))
+                            << "," << csvCell(child->text(3)) << "," << csvCell(child->text(4)) << "\n";
                     }
                 }
             }
@@ -8708,6 +8994,771 @@ namespace OpenCMM {
 
         m_currentProjectFilePath = filePath;
         setWindowTitle(QString("OpenCMM — %1").arg(QFileInfo(filePath).fileName()));
+    }
+    void MainWindow::loadProbeLibrary() {
+        m_probeLibrary.clear();
+        QSettings settings("JLS Machine", "OpenCMM");
+
+        if (settings.contains("ProbeLibrary/json")) {
+            const QByteArray raw = settings.value("ProbeLibrary/json").toByteArray();
+            const QJsonDocument doc = QJsonDocument::fromJson(raw);
+            if (doc.isArray()) {
+                const QJsonArray arr = doc.array();
+                for (const QJsonValue& v : arr) {
+                    const QJsonObject o = v.toObject();
+                    StylusProbeDef p;
+                    p.id = o.value("id").toString("T1_3MM_L20");
+                    p.name = o.value("name").toString("T1: Ø3.0mm Ruby (L20)");
+                    p.toolNumber = o.value("toolNumber").toInt(1);
+                    p.nominalTipDiameterMm = o.value("nominalTipDiameterMm").toDouble(3.0);
+                    p.effectiveRadiusMm = o.value("effectiveRadiusMm").toDouble(p.nominalTipDiameterMm * 0.5);
+                    p.stemDiameterMm = o.value("stemDiameterMm").toDouble(2.0);
+                    p.stemLengthMm = o.value("stemLengthMm").toDouble(20.0);
+                    p.tipOffsetMm = Eigen::Vector3d(
+                        o.value("ox").toDouble(0.0),
+                        o.value("oy").toDouble(0.0),
+                        o.value("oz").toDouble(0.0)
+                    );
+                    p.isCalibrated = o.value("isCalibrated").toBool(false);
+                    p.sphericityLobingMm = o.value("sphericityLobingMm").toDouble(0.0);
+                    p.lastCalibratedDate = o.value("lastCalibratedDate").toString();
+                    m_probeLibrary.push_back(p);
+                }
+            }
+        }
+
+        // Seed default shop probe library if empty
+        if (m_probeLibrary.empty()) {
+            StylusProbeDef t1;
+            t1.id = "T1_3MM_L20";
+            t1.name = "T1: Ø3.0mm Ruby x 20mm (Master)";
+            t1.toolNumber = 1;
+            t1.nominalTipDiameterMm = 3.0000;
+            t1.effectiveRadiusMm = 1.5000;
+            t1.stemDiameterMm = 2.0000;
+            t1.stemLengthMm = 20.0000;
+            m_probeLibrary.push_back(t1);
+
+            StylusProbeDef t2;
+            t2.id = "T2_2MM_L20";
+            t2.name = "T2: Ø2.0mm Ruby x 20mm (Small Bore)";
+            t2.toolNumber = 2;
+            t2.nominalTipDiameterMm = 2.0000;
+            t2.effectiveRadiusMm = 1.0000;
+            t2.stemDiameterMm = 1.5000;
+            t2.stemLengthMm = 20.0000;
+            m_probeLibrary.push_back(t2);
+
+            StylusProbeDef t3;
+            t3.id = "T3_4MM_L30";
+            t3.name = "T3: Ø4.0mm Ruby x 30mm (Deep Bore)";
+            t3.toolNumber = 3;
+            t3.nominalTipDiameterMm = 4.0000;
+            t3.effectiveRadiusMm = 2.0000;
+            t3.stemDiameterMm = 2.5000;
+            t3.stemLengthMm = 30.0000;
+            m_probeLibrary.push_back(t3);
+
+            StylusProbeDef t4;
+            t4.id = "T4_1MM_L15";
+            t4.name = "T4: Ø1.0mm Ruby x 15mm (Micro Slot)";
+            t4.toolNumber = 4;
+            t4.nominalTipDiameterMm = 1.0000;
+            t4.effectiveRadiusMm = 0.5000;
+            t4.stemDiameterMm = 0.8000;
+            t4.stemLengthMm = 15.0000;
+            m_probeLibrary.push_back(t4);
+
+            saveProbeLibrary();
+        }
+
+        const QString savedActive = settings.value("ProbeLibrary/activeId", m_probeLibrary.front().id).toString();
+        setActiveProbeById(savedActive, false);
+    }
+
+    void MainWindow::saveProbeLibrary() const {
+        QJsonArray arr;
+        for (const auto& p : m_probeLibrary) {
+            arr.append(QJsonObject{
+                { "id", p.id },
+                { "name", p.name },
+                { "toolNumber", p.toolNumber },
+                { "nominalTipDiameterMm", p.nominalTipDiameterMm },
+                { "effectiveRadiusMm", p.effectiveRadiusMm },
+                { "stemDiameterMm", p.stemDiameterMm },
+                { "stemLengthMm", p.stemLengthMm },
+                { "ox", p.tipOffsetMm.x() },
+                { "oy", p.tipOffsetMm.y() },
+                { "oz", p.tipOffsetMm.z() },
+                { "isCalibrated", p.isCalibrated },
+                { "sphericityLobingMm", p.sphericityLobingMm },
+                { "lastCalibratedDate", p.lastCalibratedDate }
+                });
+        }
+
+        QSettings settings("JLS Machine", "OpenCMM");
+        settings.setValue("ProbeLibrary/json", QJsonDocument(arr).toJson(QJsonDocument::Compact));
+        settings.setValue("ProbeLibrary/activeId", m_activeProbeId);
+        settings.sync();
+    }
+
+    const StylusProbeDef* MainWindow::findProbeById(const QString& probeId) const {
+        for (const auto& p : m_probeLibrary) {
+            if (p.id == probeId) return &p;
+        }
+        return m_probeLibrary.empty() ? nullptr : &m_probeLibrary.front();
+    }
+
+    StylusProbeDef* MainWindow::findProbeByIdMutable(const QString& probeId) {
+        for (auto& p : m_probeLibrary) {
+            if (p.id == probeId) return &p;
+        }
+        return m_probeLibrary.empty() ? nullptr : &m_probeLibrary.front();
+    }
+
+    void MainWindow::syncProbeSelectors() {
+        auto populateCombo = [this](QComboBox* cb) {
+            if (!cb) return;
+            cb->blockSignals(true);
+            cb->clear();
+            int selIdx = 0;
+            for (size_t i = 0; i < m_probeLibrary.size(); ++i) {
+                const auto& p = m_probeLibrary[i];
+                const QString calTag = p.isCalibrated ? " [CAL]" : "";
+                cb->addItem(QString("%1%2").arg(p.name, calTag), p.id);
+                if (p.id == m_activeProbeId) {
+                    selIdx = static_cast<int>(i);
+                }
+            }
+            cb->setCurrentIndex(selIdx);
+            cb->blockSignals(false);
+            };
+
+        populateCombo(m_activeProbeDroCombo);
+        populateCombo(m_activeProbeRibbonCombo);
+    }
+
+    void MainWindow::setActiveProbeById(const QString& probeId, bool announce) {
+        const StylusProbeDef* p = findProbeById(probeId);
+        if (!p) return;
+
+        m_activeProbeId = p->id;
+        m_effectiveProbeRadius = p->effectiveRadiusMm;
+        m_isProbeCalibrated = p->isCalibrated;
+        m_lastProbeLobingMm = p->sphericityLobingMm;
+        m_activeProbeStemRadiusMm = std::max(0.2, p->stemDiameterMm * 0.5);
+        m_activeProbeStemLengthMm = std::max(2.0, p->stemLengthMm);
+        m_activeProbeOffsetMm = p->tipOffsetMm;
+
+        syncProbeSelectors();
+        updateProbeStatusDisplay();
+        saveProbeLibrary();
+
+        if (announce && statusBar()) {
+            const int decimals = (m_unitSystem == UnitSystem::Millimeters) ? 4 : 5;
+            const QString unitStr = (m_unitSystem == UnitSystem::Millimeters) ? "mm" : "in";
+            statusBar()->showMessage(QString("Active Stylus Switched → %1 | Effective Tip Ø: %2 %3 (R_eff: %4 %3)")
+                .arg(p->name)
+                .arg(toDisplayUnit(p->effectiveRadiusMm * 2.0, m_unitSystem), 0, 'f', decimals)
+                .arg(unitStr)
+                .arg(toDisplayUnit(p->effectiveRadiusMm, m_unitSystem), 0, 'f', decimals));
+        }
+    }
+
+    void MainWindow::onManageProbeLibraryClicked() {
+        const int decimals = (m_unitSystem == UnitSystem::Millimeters) ? 4 : 5;
+        const QString unitStr = (m_unitSystem == UnitSystem::Millimeters) ? " mm" : " in";
+        const double toDisp = (m_unitSystem == UnitSystem::Millimeters) ? 1.0 : (1.0 / 25.4);
+        const double toMm = (m_unitSystem == UnitSystem::Millimeters) ? 1.0 : 25.4;
+
+        // Custom live 2D CAD & shaded stylus preview widget
+        class StylusPreviewWidget : public QWidget {
+        public:
+            explicit StylusPreviewWidget(QWidget* parent = nullptr) : QWidget(parent) {
+                setMinimumSize(290, 420);
+                setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+            }
+
+            void setPreviewParams(int toolNum, const QString& idStr,
+                double nomDiamDisp, double effDiamDisp,
+                double stemDiamDisp, double stemLenDisp,
+                double offXDisp, double offYDisp, double offZDisp,
+                bool calibrated, double lobingDisp,
+                const QString& uStr, int dec) {
+                m_toolNum = toolNum;
+                m_idStr = idStr;
+                m_nomDiam = std::max(0.01, nomDiamDisp);
+                m_effDiam = std::max(0.01, effDiamDisp);
+                m_stemDiam = std::max(0.01, stemDiamDisp);
+                m_stemLen = std::max(0.1, stemLenDisp);
+                m_offX = offXDisp;
+                m_offY = offYDisp;
+                m_offZ = offZDisp;
+                m_calibrated = calibrated;
+                m_lobing = lobingDisp;
+                m_unitStr = uStr;
+                m_decimals = dec;
+                update();
+            }
+
+        protected:
+            void paintEvent(QPaintEvent*) override {
+                QPainter p(this);
+                p.setRenderHint(QPainter::Antialiasing, true);
+                p.setRenderHint(QPainter::TextAntialiasing, true);
+
+                const int w = width();
+                const int h = height();
+
+                // 1. Dark CAD Blueprint Background & Grid
+                p.fillRect(rect(), QColor(13, 17, 23));
+
+                p.setPen(QPen(QColor(30, 41, 59), 1));
+                const int gridStep = 24;
+                for (int x = gridStep; x < w; x += gridStep) p.drawLine(x, 0, x, h);
+                for (int y = gridStep; y < h; y += gridStep) p.drawLine(0, y, w, y);
+
+                p.setPen(QPen(QColor(59, 130, 246, 100), 1));
+                p.drawRect(rect().adjusted(0, 0, -1, -1));
+
+                // 2. Top Telemetry Header
+                p.setFont(QFont("Consolas", 10, QFont::Bold));
+                p.setPen(QColor(226, 232, 240));
+                p.drawText(10, 20, QString("T%1 — %2").arg(m_toolNum).arg(m_idStr));
+
+                const QString badgeTxt = m_calibrated ? "CAL" : "NOMINAL";
+                const QColor badgeCol = m_calibrated ? QColor(34, 197, 94) : QColor(234, 179, 8);
+                QRect badgeRect(w - 78, 7, 68, 18);
+                p.setPen(QPen(badgeCol, 1));
+                p.setBrush(QColor(badgeCol.red(), badgeCol.green(), badgeCol.blue(), 40));
+                p.drawRoundedRect(badgeRect, 3, 3);
+                p.setFont(QFont("Segoe UI", 8, QFont::Bold));
+                p.drawText(badgeRect, Qt::AlignCenter, badgeTxt);
+
+                // 3. Compute Auto-Scaling Geometry Coordinates
+                const double topMountY = 82.0;
+                const double bottomLimitY = h - 78.0;
+                const double availHeightPx = std::max(100.0, bottomLimitY - topMountY);
+
+                const double maxGeomSpan = std::max({
+                    m_stemLen + m_nomDiam * 0.5,
+                    m_nomDiam * 2.2,
+                    m_stemDiam * 2.2,
+                    std::abs(m_offX) * 2.2 + m_nomDiam
+                    });
+                const double pxPerUnit = std::clamp(availHeightPx / (maxGeomSpan * 1.15), 2.0, 45.0);
+
+                // Keep visual diameters readable even on long styli while preserving true proportions
+                const double stemLenPx = std::clamp(m_stemLen * pxPerUnit, 45.0, availHeightPx * 0.82);
+                const double diamScale = std::max(pxPerUnit, 7.5);
+                const double nomRadPx = std::clamp(0.5 * m_nomDiam * diamScale, 5.0, w * 0.28);
+                const double effRadPx = std::clamp(0.5 * m_effDiam * diamScale, 5.0, w * 0.30);
+                const double stemRadPx = std::clamp(0.5 * m_stemDiam * diamScale, 2.0, w * 0.25);
+
+                const double cx = w * 0.52;
+                const double tipCenterX = std::clamp(cx + m_offX * pxPerUnit, 65.0, w - 65.0);
+                const double tipCenterY = topMountY + stemLenPx;
+
+                // 4. Reference Z Axis Centerline (Dashed)
+                p.setPen(QPen(QColor(100, 116, 139, 140), 1, Qt::DashDotLine));
+                p.drawLine(QPointF(cx, 36.0), QPointF(cx, tipCenterY + nomRadPx + 18.0));
+
+                // 5. Draw Probe Module Lower Boss & M2/M3 Stylus Chuck
+                const double moduleHalfW = std::max(stemRadPx + 18.0, 28.0);
+                QRectF moduleRect(cx - moduleHalfW, 34.0, moduleHalfW * 2.0, 28.0);
+                QLinearGradient modGrad(moduleRect.left(), 0, moduleRect.right(), 0);
+                modGrad.setColorAt(0.0, QColor(51, 65, 85));
+                modGrad.setColorAt(0.45, QColor(148, 163, 184));
+                modGrad.setColorAt(1.0, QColor(30, 41, 59));
+                p.setPen(QPen(QColor(100, 116, 139), 1));
+                p.setBrush(modGrad);
+                p.drawRoundedRect(moduleRect, 3, 3);
+
+                // Tapered Stylus Holder Collar
+                const double chuckHalfW = std::max(stemRadPx + 8.0, 14.0);
+                QPolygonF collarPoly;
+                collarPoly << QPointF(cx - moduleHalfW * 0.75, 62.0)
+                    << QPointF(cx + moduleHalfW * 0.75, 62.0)
+                    << QPointF(cx + chuckHalfW, topMountY)
+                    << QPointF(cx - chuckHalfW, topMountY);
+                p.setBrush(modGrad);
+                p.drawPolygon(collarPoly);
+
+                // 6. Draw Stylus Stem (Tungsten Carbide / Ceramic Metallic Gradient)
+                QPolygonF stemPoly;
+                stemPoly << QPointF(cx - stemRadPx, topMountY)
+                    << QPointF(cx + stemRadPx, topMountY)
+                    << QPointF(tipCenterX + stemRadPx, tipCenterY)
+                    << QPointF(tipCenterX - stemRadPx, tipCenterY);
+
+                QLinearGradient stemGrad(cx - stemRadPx, 0, cx + stemRadPx, 0);
+                stemGrad.setColorAt(0.0, QColor(100, 116, 139));
+                stemGrad.setColorAt(0.4, QColor(241, 245, 249));
+                stemGrad.setColorAt(1.0, QColor(71, 85, 105));
+                p.setPen(QPen(QColor(148, 163, 184), 1));
+                p.setBrush(stemGrad);
+                p.drawPolygon(stemPoly);
+
+                // 7. Draw Ruby Sphere at Tip
+                QPointF rubyCenter(tipCenterX, tipCenterY);
+                QRadialGradient rubyGrad(
+                    rubyCenter - QPointF(nomRadPx * 0.35, nomRadPx * 0.35),
+                    nomRadPx * 1.35
+                );
+                rubyGrad.setColorAt(0.0, QColor(255, 205, 215));
+                rubyGrad.setColorAt(0.28, QColor(244, 63, 94));
+                rubyGrad.setColorAt(0.75, QColor(190, 18, 60));
+                rubyGrad.setColorAt(1.0, QColor(100, 10, 35));
+
+                p.setPen(QPen(QColor(251, 113, 133), 1.2));
+                p.setBrush(rubyGrad);
+                p.drawEllipse(rubyCenter, nomRadPx, nomRadPx);
+
+                // Effective Calibrated Radius Ring (Dashed Cyan/Green)
+                if (m_calibrated || std::abs(m_effDiam - m_nomDiam) > 1e-5) {
+                    QPen calPen(m_calibrated ? QColor(74, 222, 128) : QColor(56, 189, 248), 1.4, Qt::DashLine);
+                    p.setPen(calPen);
+                    p.setBrush(Qt::NoBrush);
+                    p.drawEllipse(rubyCenter, effRadPx + 2.0, effRadPx + 2.0);
+                }
+
+                // Crosshair at Ruby Center
+                p.setPen(QPen(QColor(255, 255, 255, 180), 1));
+                p.drawLine(QPointF(tipCenterX - 4.0, tipCenterY), QPointF(tipCenterX + 4.0, tipCenterY));
+                p.drawLine(QPointF(tipCenterX, tipCenterY - 4.0), QPointF(tipCenterX, tipCenterY + 4.0));
+
+                // 8. CAD Dimension Callouts (Length L, Stem Ø, Ruby Ø)
+                p.setFont(QFont("Consolas", 8, QFont::Bold));
+                const QColor dimCol(56, 189, 248);
+                p.setPen(QPen(dimCol, 1));
+
+                // Left Dimension: Stylus Length L
+                const double dimX = 28.0;
+                p.drawLine(QPointF(dimX - 4.0, topMountY), QPointF(cx - chuckHalfW - 4.0, topMountY));
+                p.drawLine(QPointF(dimX - 4.0, tipCenterY), QPointF(tipCenterX - nomRadPx - 4.0, tipCenterY));
+                p.drawLine(QPointF(dimX, topMountY), QPointF(dimX, tipCenterY));
+                // Arrowheads
+                p.drawLine(QPointF(dimX, topMountY), QPointF(dimX - 3.0, topMountY + 6.0));
+                p.drawLine(QPointF(dimX, topMountY), QPointF(dimX + 3.0, topMountY + 6.0));
+                p.drawLine(QPointF(dimX, tipCenterY), QPointF(dimX - 3.0, tipCenterY - 6.0));
+                p.drawLine(QPointF(dimX, tipCenterY), QPointF(dimX + 3.0, tipCenterY - 6.0));
+
+                const double midStemY = 0.5 * (topMountY + tipCenterY);
+                QRectF lenLblRect(4.0, midStemY - 10.0, 95.0, 18.0);
+                p.fillRect(lenLblRect, QColor(13, 17, 23, 215));
+                p.drawText(lenLblRect, Qt::AlignLeft | Qt::AlignVCenter,
+                    QString("L=%1%2").arg(m_stemLen, 0, 'f', 1).arg(m_unitStr));
+
+                // Right Callout: Stem Ø
+                const double stemCallY = topMountY + stemLenPx * 0.42;
+                const double stemEdgeX = cx + (tipCenterX - cx) * 0.42 + stemRadPx;
+                p.setPen(QPen(QColor(148, 163, 184), 1));
+                p.drawLine(QPointF(stemEdgeX, stemCallY), QPointF(stemEdgeX + 18.0, stemCallY - 10.0));
+                p.drawText(QPointF(stemEdgeX + 21.0, stemCallY - 7.0),
+                    QString("Stem Ø%1").arg(m_stemDiam, 0, 'f', 2));
+
+                // Right Callout: Ruby Tip Ø
+                p.setPen(QPen(QColor(251, 113, 133), 1));
+                const double rubyEdgeX = tipCenterX + nomRadPx * 0.707;
+                const double rubyEdgeY = tipCenterY + nomRadPx * 0.707;
+                p.drawLine(QPointF(rubyEdgeX, rubyEdgeY), QPointF(rubyEdgeX + 16.0, rubyEdgeY + 12.0));
+                p.drawText(QPointF(rubyEdgeX - 10.0, rubyEdgeY + 25.0),
+                    QString("Tip Ø%1%2").arg(m_effDiam, 0, 'f', m_decimals).arg(m_unitStr));
+
+                // 9. Bottom Clearance & Offset Status Banner
+                const double radialOverhang = 0.5 * (m_effDiam - m_stemDiam);
+                const bool shankRisk = (radialOverhang <= 0.0001);
+
+                QRectF footerRect(8.0, h - 52.0, w - 16.0, 44.0);
+                const QColor footBorder = shankRisk ? QColor(239, 68, 68) : QColor(34, 197, 94);
+                p.setPen(QPen(footBorder, 1));
+                p.setBrush(QColor(footBorder.red(), footBorder.green(), footBorder.blue(), 28));
+                p.drawRoundedRect(footerRect, 4, 4);
+
+                p.setFont(QFont("Consolas", 8, QFont::Bold));
+                p.setPen(shankRisk ? QColor(252, 165, 165) : QColor(134, 239, 172));
+                const QString clearMsg = shankRisk
+                    ? "⚠ SHANK ≥ TIP Ø: SIDE-WALL SHANKING RISK!"
+                    : QString("Radial Wall Overhang: +%1%2").arg(radialOverhang, 0, 'f', m_decimals).arg(m_unitStr);
+                p.drawText(footerRect.adjusted(8, 4, -8, -22), Qt::AlignLeft | Qt::AlignVCenter, clearMsg);
+
+                p.setPen(QColor(148, 163, 184));
+                p.drawText(footerRect.adjusted(8, 22, -8, -4), Qt::AlignLeft | Qt::AlignVCenter,
+                    QString("Offset dXYZ: (%1, %2, %3)%4")
+                    .arg(m_offX, 0, 'f', 2)
+                    .arg(m_offY, 0, 'f', 2)
+                    .arg(m_offZ, 0, 'f', 2)
+                    .arg(m_unitStr));
+            }
+
+        private:
+            int m_toolNum = 1;
+            QString m_idStr = "T1";
+            double m_nomDiam = 3.0;
+            double m_effDiam = 3.0;
+            double m_stemDiam = 2.0;
+            double m_stemLen = 20.0;
+            double m_offX = 0.0;
+            double m_offY = 0.0;
+            double m_offZ = 0.0;
+            bool m_calibrated = false;
+            double m_lobing = 0.0;
+            QString m_unitStr = " mm";
+            int m_decimals = 4;
+        };
+
+        QDialog dlg(this);
+        dlg.setWindowTitle("OpenCMM — Stylus & Probe Library Manager");
+        dlg.resize(1120, 520);
+        if (m_isDarkMode) {
+            dlg.setStyleSheet(
+                "QDialog { background-color: #1e2227; color: #e2e8f0; }"
+                "QLabel { color: #e2e8f0; font-size: 12px; }"
+                "QGroupBox { background-color: #181a1f; border: 1px solid #3a3f4b; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #61afef; font-weight: bold; }"
+                "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }"
+                "QTreeWidget { background-color: #181a1f; color: #e2e8f0; border: 1px solid #3a3f4b; border-radius: 4px; font-size: 12px; }"
+                "QTreeWidget::item { padding: 4px 2px; }"
+                "QTreeWidget::item:hover { background-color: #282c34; }"
+                "QTreeWidget::item:selected { background-color: #2d5a88; color: #ffffff; }"
+                "QHeaderView::section { background-color: #282c34; color: #abb2bf; padding: 5px 6px; border: 1px solid #3a3f4b; font-weight: bold; }"
+                "QLineEdit, QSpinBox, QDoubleSpinBox { background-color: #0d0f12; color: #ffffff; border: 1px solid #3a3f4b; border-radius: 3px; padding: 4px 6px; font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; }"
+                "QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid #61afef; }"
+                "QCheckBox { color: #e2e8f0; font-weight: bold; spacing: 6px; }"
+                "QPushButton { background-color: #282c34; color: #e2e8f0; border: 1px solid #3a3f4b; border-radius: 4px; padding: 5px 12px; font-weight: bold; }"
+                "QPushButton:hover { background-color: #3e4451; border: 1px solid #61afef; color: #ffffff; }"
+                "QPushButton:pressed { background-color: #181a1f; }"
+            );
+        }
+        else {
+            dlg.setStyleSheet(
+                "QDialog { background-color: #f1f5f9; color: #1e293b; }"
+                "QLabel { color: #1e293b; font-size: 12px; }"
+                "QGroupBox { background-color: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; margin-top: 10px; padding-top: 12px; color: #0284c7; font-weight: bold; }"
+                "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; }"
+                "QTreeWidget { background-color: #ffffff; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 4px; font-size: 12px; }"
+                "QTreeWidget::item { padding: 4px 2px; }"
+                "QTreeWidget::item:selected { background-color: #0284c7; color: #ffffff; }"
+                "QHeaderView::section { background-color: #e2e8f0; color: #334155; padding: 5px 6px; border: 1px solid #cbd5e1; font-weight: bold; }"
+                "QLineEdit, QSpinBox, QDoubleSpinBox { background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 3px; padding: 4px 6px; font-family: 'Consolas', monospace; font-size: 12px; font-weight: bold; }"
+                "QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid #0284c7; }"
+                "QCheckBox { color: #1e293b; font-weight: bold; spacing: 6px; }"
+                "QPushButton { background-color: #ffffff; color: #334155; border: 1px solid #cbd5e1; border-radius: 4px; padding: 5px 12px; font-weight: bold; }"
+                "QPushButton:hover { background-color: #e2e8f0; border: 1px solid #0284c7; color: #0f172a; }"
+            );
+        }
+
+        auto* mainLay = new QHBoxLayout(&dlg);
+
+        // 1. Left Column: Configured Probes Table + Action Buttons
+        auto* leftCol = new QVBoxLayout();
+        leftCol->addWidget(new QLabel("<b>Configured Styli / Probes:</b>", &dlg));
+
+        auto* tree = new QTreeWidget(&dlg);
+        tree->setColumnCount(5);
+        tree->setHeaderLabels({ "Tool #", "ID / Label", "Description", "Eff. Tip Ø", "Status" });
+        tree->setRootIsDecorated(false);
+        tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+        tree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        tree->header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+        leftCol->addWidget(tree, 1);
+
+        auto* listBtnRow = new QHBoxLayout();
+        auto* btnNew = new QPushButton("➕ New Probe", &dlg);
+        auto* btnSetActive = new QPushButton("✓ Set as Active Probe", &dlg);
+        btnSetActive->setStyleSheet("background-color: #14532d; color: #86efac; font-weight: bold; padding: 5px 10px;");
+        auto* btnDelete = new QPushButton("🗑 Delete", &dlg);
+        listBtnRow->addWidget(btnNew);
+        listBtnRow->addWidget(btnSetActive);
+        listBtnRow->addStretch(1);
+        listBtnRow->addWidget(btnDelete);
+        leftCol->addLayout(listBtnRow);
+
+        mainLay->addLayout(leftCol, 3);
+
+        // 2. Center Column: Live Graphical Probe Preview
+        auto* previewGroup = new QGroupBox("LIVE STYLUS BLUEPRINT PREVIEW", &dlg);
+        auto* previewLay = new QVBoxLayout(previewGroup);
+        previewLay->setContentsMargins(6, 10, 6, 6);
+        auto* previewWidget = new StylusPreviewWidget(previewGroup);
+        previewLay->addWidget(previewWidget, 1);
+        mainLay->addWidget(previewGroup, 2);
+
+        // 3. Right Column: Probe Geometry & Calibration Editor
+        auto* rightGroup = new QGroupBox("STYLUS GEOMETRY && CALIBRATION", &dlg);
+        auto* form = new QFormLayout(rightGroup);
+        form->setSpacing(8);
+
+        auto* idEdit = new QLineEdit(&dlg);
+        auto* nameEdit = new QLineEdit(&dlg);
+        auto* toolNumSpin = new QSpinBox(&dlg);
+        toolNumSpin->setRange(1, 99);
+
+        auto makeDimSpin = [&](double minV, double maxV, double step = 0.5) {
+            auto* s = new QDoubleSpinBox(&dlg);
+            s->setRange(minV * toDisp, maxV * toDisp);
+            s->setSingleStep(step * toDisp);
+            s->setDecimals(decimals);
+            s->setSuffix(unitStr);
+            return s;
+            };
+
+        auto* nomDiamSpin = makeDimSpin(0.1, 100.0, 0.5);
+        auto* effDiamSpin = makeDimSpin(0.1, 100.0, 0.5);
+        auto* stemDiamSpin = makeDimSpin(0.1, 50.0, 0.25);
+        auto* stemLenSpin = makeDimSpin(1.0, 500.0, 5.0);
+
+        auto* offXSpin = makeDimSpin(-500.0, 500.0, 1.0);
+        auto* offYSpin = makeDimSpin(-500.0, 500.0, 1.0);
+        auto* offZSpin = makeDimSpin(-500.0, 500.0, 1.0);
+
+        auto* calCheck = new QCheckBox("Mark as Master-Ball Calibrated", &dlg);
+        auto* lobingSpin = makeDimSpin(0.0, 10.0, 0.001);
+
+        form->addRow("DMIS Sensor ID:", idEdit);
+        form->addRow("Display Name:", nameEdit);
+        form->addRow("Tool / Station #:", toolNumSpin);
+        form->addRow("Nominal Ruby Ø:", nomDiamSpin);
+        form->addRow("Effective Calibrated Ø:", effDiamSpin);
+        form->addRow("Shank / Stem Ø:", stemDiamSpin);
+        form->addRow("Stylus Length (L):", stemLenSpin);
+        form->addRow("Tip Offset dX:", offXSpin);
+        form->addRow("Tip Offset dY:", offYSpin);
+        form->addRow("Tip Offset dZ:", offZSpin);
+        form->addRow("", calCheck);
+        form->addRow("Sphericity / Lobing:", lobingSpin);
+
+        auto* btnSaveChanges = new QPushButton("💾 Save Changes to Selected Probe", rightGroup);
+        btnSaveChanges->setStyleSheet("background-color: #1e3a8a; color: #93c5fd; font-weight: bold; padding: 6px;");
+        form->addRow(btnSaveChanges);
+
+        auto* btnCalibrateWizard = new QPushButton("🔴 Calibrate Active Probe on Master Ball...", rightGroup);
+        btnCalibrateWizard->setStyleSheet("background-color: #5a32a3; color: #ffffff; font-weight: bold; padding: 6px;");
+        form->addRow(btnCalibrateWizard);
+
+        auto* closeBox = new QDialogButtonBox(QDialogButtonBox::Close, rightGroup);
+        connect(closeBox, &QDialogButtonBox::rejected, &dlg, &QDialog::accept);
+        form->addRow(closeBox);
+
+        mainLay->addWidget(rightGroup, 2);
+
+        auto syncPreviewFromForm = [&]() {
+            previewWidget->setPreviewParams(
+                toolNumSpin->value(),
+                idEdit->text().trimmed(),
+                nomDiamSpin->value(),
+                effDiamSpin->value(),
+                stemDiamSpin->value(),
+                stemLenSpin->value(),
+                offXSpin->value(),
+                offYSpin->value(),
+                offZSpin->value(),
+                calCheck->isChecked(),
+                lobingSpin->value(),
+                unitStr,
+                decimals
+            );
+            };
+
+        // Live-update the graphic whenever any field or spinbox is adjusted
+        connect(idEdit, &QLineEdit::textChanged, &dlg, [&](const QString&) { syncPreviewFromForm(); });
+        connect(toolNumSpin, QOverload<int>::of(&QSpinBox::valueChanged), &dlg, [&](int) { syncPreviewFromForm(); });
+        connect(nomDiamSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double val) {
+            if (!calCheck->isChecked()) {
+                effDiamSpin->blockSignals(true);
+                effDiamSpin->setValue(val);
+                effDiamSpin->blockSignals(false);
+            }
+            syncPreviewFromForm();
+            });
+        connect(effDiamSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(stemDiamSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(stemLenSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(offXSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(offYSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(offZSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+        connect(calCheck, &QCheckBox::toggled, &dlg, [&](bool) { syncPreviewFromForm(); });
+        connect(lobingSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), &dlg, [&](double) { syncPreviewFromForm(); });
+
+        auto refreshTree = [&]() {
+            tree->blockSignals(true);
+            tree->clear();
+            QTreeWidgetItem* activeItem = nullptr;
+
+            for (const auto& p : m_probeLibrary) {
+                const bool isAct = (p.id == m_activeProbeId);
+                const QString statusTxt = isAct
+                    ? (p.isCalibrated ? "★ ACTIVE (CAL)" : "★ ACTIVE (NOM)")
+                    : (p.isCalibrated ? "CALIBRATED" : "NOMINAL");
+
+                auto* item = new QTreeWidgetItem(tree, {
+                    QString("T%1").arg(p.toolNumber),
+                    p.id,
+                    p.name,
+                    QString("%1%2").arg(toDisplayUnit(p.effectiveRadiusMm * 2.0, m_unitSystem), 0, 'f', decimals).arg(unitStr),
+                    statusTxt
+                    });
+                item->setData(0, Qt::UserRole, p.id);
+                item->setForeground(4, QBrush(QColor(isAct ? "#4ade80" : (p.isCalibrated ? "#38bdf8" : "#e5c07b"))));
+                if (isAct) activeItem = item;
+            }
+            tree->blockSignals(false);
+            if (activeItem) {
+                tree->setCurrentItem(activeItem);
+            }
+            else if (tree->topLevelItemCount() > 0) {
+                tree->setCurrentItem(tree->topLevelItem(0));
+            }
+            };
+
+        auto loadSelectedIntoForm = [&]() {
+            QTreeWidgetItem* cur = tree->currentItem();
+            if (!cur) return;
+            const StylusProbeDef* p = findProbeById(cur->data(0, Qt::UserRole).toString());
+            if (!p) return;
+
+            idEdit->blockSignals(true);
+            toolNumSpin->blockSignals(true);
+            nomDiamSpin->blockSignals(true);
+            effDiamSpin->blockSignals(true);
+            stemDiamSpin->blockSignals(true);
+            stemLenSpin->blockSignals(true);
+            offXSpin->blockSignals(true);
+            offYSpin->blockSignals(true);
+            offZSpin->blockSignals(true);
+            calCheck->blockSignals(true);
+            lobingSpin->blockSignals(true);
+
+            idEdit->setText(p->id);
+            nameEdit->setText(p->name);
+            toolNumSpin->setValue(p->toolNumber);
+            nomDiamSpin->setValue(p->nominalTipDiameterMm * toDisp);
+            effDiamSpin->setValue(p->effectiveRadiusMm * 2.0 * toDisp);
+            stemDiamSpin->setValue(p->stemDiameterMm * toDisp);
+            stemLenSpin->setValue(p->stemLengthMm * toDisp);
+            offXSpin->setValue(p->tipOffsetMm.x() * toDisp);
+            offYSpin->setValue(p->tipOffsetMm.y() * toDisp);
+            offZSpin->setValue(p->tipOffsetMm.z() * toDisp);
+            calCheck->setChecked(p->isCalibrated);
+            lobingSpin->setValue(p->sphericityLobingMm * toDisp);
+
+            idEdit->blockSignals(false);
+            toolNumSpin->blockSignals(false);
+            nomDiamSpin->blockSignals(false);
+            effDiamSpin->blockSignals(false);
+            stemDiamSpin->blockSignals(false);
+            stemLenSpin->blockSignals(false);
+            offXSpin->blockSignals(false);
+            offYSpin->blockSignals(false);
+            offZSpin->blockSignals(false);
+            calCheck->blockSignals(false);
+            lobingSpin->blockSignals(false);
+
+            syncPreviewFromForm();
+            };
+
+        connect(tree, &QTreeWidget::currentItemChanged, &dlg, [&](QTreeWidgetItem*, QTreeWidgetItem*) {
+            loadSelectedIntoForm();
+            });
+
+        connect(btnSaveChanges, &QPushButton::clicked, &dlg, [&]() {
+            QTreeWidgetItem* cur = tree->currentItem();
+            if (!cur) return;
+            const QString origId = cur->data(0, Qt::UserRole).toString();
+            StylusProbeDef* p = findProbeByIdMutable(origId);
+            if (!p) return;
+
+            QString newId = idEdit->text().trimmed().replace(' ', '_');
+            if (newId.isEmpty()) newId = origId;
+
+            if (m_activeProbeId == origId) {
+                m_activeProbeId = newId;
+            }
+            p->id = newId;
+            p->name = nameEdit->text().trimmed().isEmpty() ? newId : nameEdit->text().trimmed();
+            p->toolNumber = toolNumSpin->value();
+            p->nominalTipDiameterMm = nomDiamSpin->value() * toMm;
+            p->effectiveRadiusMm = (effDiamSpin->value() * toMm) * 0.5;
+            p->stemDiameterMm = stemDiamSpin->value() * toMm;
+            p->stemLengthMm = stemLenSpin->value() * toMm;
+            p->tipOffsetMm = Eigen::Vector3d(
+                offXSpin->value() * toMm,
+                offYSpin->value() * toMm,
+                offZSpin->value() * toMm
+            );
+            p->isCalibrated = calCheck->isChecked();
+            p->sphericityLobingMm = lobingSpin->value() * toMm;
+
+            setActiveProbeById(m_activeProbeId, false);
+            refreshTree();
+            syncPreviewFromForm();
+            statusBar()->showMessage("Saved updates to stylus '" + p->name + "'.");
+            });
+
+        connect(btnNew, &QPushButton::clicked, &dlg, [&]() {
+            const int nextTool = static_cast<int>(m_probeLibrary.size()) + 1;
+            StylusProbeDef np;
+            np.toolNumber = nextTool;
+            np.id = QString("T%1_3MM_L20").arg(nextTool);
+            np.name = QString("T%1: Ø3.0mm Ruby x 20mm").arg(nextTool);
+            np.nominalTipDiameterMm = 3.0;
+            np.effectiveRadiusMm = 1.5;
+            np.stemDiameterMm = 2.0;
+            np.stemLengthMm = 20.0;
+            m_probeLibrary.push_back(np);
+            saveProbeLibrary();
+            syncProbeSelectors();
+            refreshTree();
+            tree->setCurrentItem(tree->topLevelItem(tree->topLevelItemCount() - 1));
+            });
+
+        connect(btnSetActive, &QPushButton::clicked, &dlg, [&]() {
+            QTreeWidgetItem* cur = tree->currentItem();
+            if (!cur) return;
+            const QString pid = cur->data(0, Qt::UserRole).toString();
+            setActiveProbeById(pid, true);
+            refreshTree();
+            });
+
+        connect(btnDelete, &QPushButton::clicked, &dlg, [&]() {
+            if (m_probeLibrary.size() <= 1) {
+                QMessageBox::warning(&dlg, "Cannot Delete Last Probe", "At least one stylus must remain in the Probe Library.");
+                return;
+            }
+            QTreeWidgetItem* cur = tree->currentItem();
+            if (!cur) return;
+            const QString pid = cur->data(0, Qt::UserRole).toString();
+
+            m_probeLibrary.erase(
+                std::remove_if(m_probeLibrary.begin(), m_probeLibrary.end(), [&](const StylusProbeDef& item) {
+                    return item.id == pid;
+                    }),
+                m_probeLibrary.end()
+            );
+
+            if (m_activeProbeId == pid) {
+                setActiveProbeById(m_probeLibrary.front().id, true);
+            }
+            else {
+                saveProbeLibrary();
+                syncProbeSelectors();
+            }
+            refreshTree();
+            });
+
+        connect(btnCalibrateWizard, &QPushButton::clicked, &dlg, [&]() {
+            QTreeWidgetItem* cur = tree->currentItem();
+            if (cur) {
+                setActiveProbeById(cur->data(0, Qt::UserRole).toString(), false);
+            }
+            dlg.accept();
+            onCalibrateProbeClicked();
+            });
+
+        refreshTree();
+        loadSelectedIntoForm();
+        dlg.exec();
     }
 
 } // namespace OpenCMM

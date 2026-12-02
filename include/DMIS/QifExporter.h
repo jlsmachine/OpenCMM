@@ -13,11 +13,11 @@ namespace OpenCMM {
         QString featureName;
         QString refId;          // Parsed DMIS 5.3 REFID / QIF identifier
         QString featureType;    // "Bore", "Plane", "Sphere", etc.
-        double nominalMm;
-        double actualMm;
-        double plusTolMm;
-        double minusTolMm;
-        bool passed;
+        double nominalMm = 0.0;
+        double actualMm = 0.0;
+        double plusTolMm = 0.0;
+        double minusTolMm = 0.0;
+        bool passed = false;
     };
 
     class QifExporter {

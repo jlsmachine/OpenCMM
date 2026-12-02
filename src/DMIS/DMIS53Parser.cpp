@@ -36,7 +36,8 @@ namespace OpenCMM {
             std::string t = trimStr(token);
             std::string u = toUpperStr(t);
             std::string p = toUpperStr(prefix) + "(";
-            if (u.rfind(p, 0) == 0 && u.back() == ')' && t.size() > p.size() + 1) {
+            if (u.rfind(p, 0) == 0 && !u.empty() && u.back() == ')') {
+                if (t.size() <= p.size() + 1) return std::string();
                 return trimStr(t.substr(p.size(), t.size() - p.size() - 1));
             }
             return t;
@@ -82,11 +83,30 @@ namespace OpenCMM {
             return out;
         }
 
+        std::string stripInlineComment(const std::string& s) {
+            bool inSingle = false;
+            bool inDouble = false;
+            for (size_t i = 0; i + 1 < s.size(); ++i) {
+                if (s[i] == '\'' && !inDouble) {
+                    inSingle = !inSingle;
+                }
+                else if (s[i] == '"' && !inSingle) {
+                    inDouble = !inDouble;
+                }
+                else if (!inSingle && !inDouble && s[i] == '$' && s[i + 1] == '$') {
+                    return trimStr(s.substr(0, i));
+                }
+            }
+            return s;
+        }
+
         bool tryParseDouble(const std::string& s, double& outVal) {
+            const std::string trimmed = trimStr(s);
+            if (trimmed.empty()) return false;
             try {
                 size_t idx = 0;
-                double v = std::stod(trimStr(s), &idx);
-                if (idx > 0) {
+                double v = std::stod(trimmed, &idx);
+                if (idx == trimmed.size() && std::isfinite(v)) {
                     outVal = v;
                     return true;
                 }
@@ -100,7 +120,72 @@ namespace OpenCMM {
     DMIS53Parser::~DMIS53Parser() = default;
 
     bool DMIS53Parser::runSelfTest() {
-        return true;
+        try {
+            // 1. 64-character identifier boundary
+            const std::string ok64(64, 'A');
+            if (validateAndTrimIdentifier("  " + ok64 + "  ") != ok64) return false;
+
+            bool threwOn65 = false;
+            try {
+                validateAndTrimIdentifier(std::string(65, 'B'));
+            }
+            catch (const std::runtime_error&) {
+                threwOn65 = true;
+            }
+            if (!threwOn65) return false;
+
+            // 2. Case-insensitive REFID/ with >64-char quoted payload
+            const std::string longPayload = "urn:qif:example:very-long-external-persistent-identifier-exceeding-64-chars-123456";
+            RefIdMapping ref = parseRefIdStatement("refid/F(BORE_1), qif, 'QPId', '" + longPayload + "'");
+            if (ref.targetObject != "F(BORE_1)" || ref.idType != "QIF" || ref.valueOrObjId != longPayload) {
+                return false;
+            }
+
+            // 3. Full program with UNITS/INCH, $ line continuation, inline $$ comment, DATDEF/DATSET
+            const std::string sampleDmis =
+                "FILNAM/'TEST_PART', 05.3\n"
+                "UNITS/INCH, ANGDEC\n"
+                "REFID/F(DAT_A), QIF, 'QPId', 'UUID-A'\n"
+                "F(DAT_A) = FEAT/PLANE, CART, 0.0, 0.0, 1.0, $\n"
+                "  0.0, 0.0, 1.0 $$ inline comment\n"
+                "MEAS/PLANE, F(DAT_A), 3\n"
+                "  PTMEAS/CART, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0\n"
+                "  PTMEAS/CART, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0\n"
+                "  PTMEAS/CART, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0\n"
+                "ENDMES\n"
+                "DATDEF/F(DAT_A), DAT(A)\n"
+                "F(DAT_B) = FEAT/LINE, UNBND, CART, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0\n"
+                "DATDEF/F(DAT_B), DAT(B)\n"
+                "F(DAT_C) = FEAT/CIRCLE, INNER, CART, 2.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.5\n"
+                "DATDEF/F(DAT_C), DAT(C)\n"
+                "DATSET/DAT(A), ZDIR, ZORIG, DAT(B), XDIR, YORIG, DAT(C), XORIG\n";
+
+            DmisProgramData prog = parseDmisProgramText(sampleDmis);
+            if (!prog.valid || prog.partName != "TEST_PART" || prog.units != "INCH") return false;
+            if (prog.features.size() != 3) return false;
+            if (std::abs(prog.features[0].nomZ - 25.4) > 1e-6) return false;
+            if (std::abs(prog.features[2].nominalDiameter - 12.7) > 1e-6) return false;
+            if (prog.features[0].refId != "UUID-A") return false;
+            if (!prog.datumAlignment.has321Alignment || prog.datumAlignment.primaryFeatureLabel != "DAT_A") return false;
+
+            // 4. Graceful error return (no uncaught exception) on >64-char feature label
+            const std::string badIdentDmis =
+                "F(" + std::string(70, 'X') + ") = FEAT/PLANE, CART, 0, 0, 0, 0, 0, 1\n";
+            DmisProgramData badProg = parseDmisProgramText(badIdentDmis);
+            if (badProg.valid || badProg.errorMessage.empty()) return false;
+
+            // 5. Reject NaN/Inf and trailing numeric garbage
+            double parsedVal = 0.0;
+            if (tryParseDouble("NaN", parsedVal)) return false;
+            if (tryParseDouble("Inf", parsedVal)) return false;
+            if (tryParseDouble("12.5mm", parsedVal)) return false;
+            if (!tryParseDouble(" -12.5 ", parsedVal) || std::abs(parsedVal + 12.5) > 1e-9) return false;
+
+            return true;
+        }
+        catch (...) {
+            return false;
+        }
     }
 
     std::string DMIS53Parser::validateAndTrimIdentifier(const std::string& rawIdent) {
@@ -112,26 +197,23 @@ namespace OpenCMM {
     }
 
     RefIdMapping DMIS53Parser::parseRefIdStatement(const std::string& statement) {
-        if (statement.rfind("REFID/", 0) != 0) {
+        const std::string trimmed = trimStr(statement);
+        const std::string upper = toUpperStr(trimmed);
+        if (upper.rfind("REFID/", 0) != 0) {
             throw std::invalid_argument("Not a valid REFID statement.");
         }
 
-        std::string argsStr = statement.substr(6);
-        std::vector<std::string> rawTokens = splitCsvRespectingQuotes(argsStr);
-        std::vector<std::string> tokens;
-        for (const auto& rt : rawTokens) {
-            tokens.push_back(validateAndTrimIdentifier(rt));
-        }
-
-        if (tokens.size() < 3) {
+        std::string argsStr = trimmed.substr(6);
+        std::vector<std::string> tokens = splitCsvRespectingQuotes(argsStr);
+        if (tokens.size() < 4) {
             throw std::runtime_error("Syntax Error: Insufficient parameters in REFID statement.");
         }
 
         RefIdMapping mapping;
-        mapping.targetObject = tokens[0];
-        mapping.idType = tokens[1];
+        mapping.targetObject = validateAndTrimIdentifier(tokens[0]);
+        mapping.idType = toUpperStr(trimStr(tokens[1]));
 
-        if ((mapping.idType == "NAME" || mapping.idType == "QIF") && tokens.size() >= 4) {
+        if (mapping.idType == "NAME" || mapping.idType == "QIF") {
             mapping.keyOrDocId = unquoteStr(tokens[2]);
             mapping.valueOrObjId = unquoteStr(tokens[3]);
         }
@@ -187,25 +269,9 @@ namespace OpenCMM {
             return prog.features.back();
         };
 
-        while (std::getline(stream, rawLine)) {
-            std::string line = trimStr(rawLine);
-            if (line.empty() || line.rfind("$$", 0) == 0) {
-                continue;
-            }
-
-            if (!line.empty() && line.back() == '&') {
-                accumulatedLine += line.substr(0, line.size() - 1) + " ";
-                continue;
-            }
-            if (!accumulatedLine.empty()) {
-                line = accumulatedLine + line;
-                accumulatedLine.clear();
-            }
-
-            if (!line.empty() && line.back() == '$') {
-                line.pop_back();
-                line = trimStr(line);
-            }
+        auto processLogicalLine = [&](const std::string& logicalLine) {
+            const std::string line = trimStr(logicalLine);
+            if (line.empty()) return;
 
             std::string upperLine = toUpperStr(line);
 
@@ -215,23 +281,24 @@ namespace OpenCMM {
                 if (!args.empty()) {
                     prog.partName = unquoteStr(args[0]);
                 }
-                continue;
+                return;
             }
 
             // 2. UNITS/MM or UNITS/INCH
             if (upperLine.rfind("UNITS/", 0) == 0) {
                 auto args = splitCsvRespectingQuotes(upperLine.substr(6));
                 if (!args.empty()) {
-                    if (args[0].find("IN") != std::string::npos) {
+                    const std::string unitTok = trimStr(args[0]);
+                    if (unitTok == "IN" || unitTok == "INCH") {
                         prog.units = "INCH";
                         unitScaleToMm = 25.4;
                     }
-                    else {
+                    else if (unitTok == "MM") {
                         prog.units = "MM";
                         unitScaleToMm = 1.0;
                     }
                 }
-                continue;
+                return;
             }
 
             // 3. SNSTYP/INDEX, 1, <diam>
@@ -241,7 +308,7 @@ namespace OpenCMM {
                 if (args.size() >= 2 && tryParseDouble(args.back(), diam) && diam > 0.0) {
                     prog.stylusDiameterMm = diam * unitScaleToMm;
                 }
-                continue;
+                return;
             }
 
             // 4. CLEARP/ZPLUS, <z>
@@ -254,7 +321,7 @@ namespace OpenCMM {
                 else if (args.size() == 1 && tryParseDouble(args[0], zVal)) {
                     prog.clearanceZMm = zVal * unitScaleToMm;
                 }
-                continue;
+                return;
             }
 
             // 5. REFID/F(FEAT_1), QIF, 'QPId', '<uuid>'
@@ -269,7 +336,7 @@ namespace OpenCMM {
                     }
                 }
                 catch (...) {}
-                continue;
+                return;
             }
 
             // 6. DATDEF/FA(DATUM_A), DAT(A)  or  DATDEF/F(DATUM_A), DAT(A)
@@ -286,11 +353,11 @@ namespace OpenCMM {
                         }
                     }
                 }
-                continue;
+                return;
             }
 
             // 7. DATSET/DAT(A), ZDIR, ZORIG, DAT(B), XDIR, YORIG, DAT(C), XORIG
-            if (upperLine.find("DATSET/") != std::string::npos) {
+            if (upperLine.rfind("DATSET/", 0) == 0 || upperLine.find("=DATSET/") != std::string::npos || upperLine.find("= DATSET/") != std::string::npos) {
                 size_t dsPos = upperLine.find("DATSET/");
                 auto tokens = splitCsvRespectingQuotes(upperLine.substr(dsPos + 7));
                 std::vector<std::string> datLetters;
@@ -308,14 +375,14 @@ namespace OpenCMM {
                     prog.datumAlignment.secondaryDatumLetter = datLetters[1];
                     prog.datumAlignment.tertiaryDatumLetter = datLetters[2];
                 }
-                continue;
+                return;
             }
 
             // 8. Feature Definition: F(LABEL) = FEAT/TYPE, ...
             if (upperLine.rfind("F(", 0) == 0 && upperLine.find("FEAT/") != std::string::npos) {
                 size_t eqPos = line.find('=');
                 size_t featPos = upperLine.find("FEAT/");
-                if (eqPos != std::string::npos && featPos != std::string::npos) {
+                if (eqPos != std::string::npos && featPos != std::string::npos && featPos > eqPos) {
                     std::string lhsLabel = line.substr(0, eqPos);
                     std::string rhsBody = line.substr(featPos + 5);
                     auto tokens = splitCsvRespectingQuotes(rhsBody);
@@ -355,9 +422,12 @@ namespace OpenCMM {
                                 feat.nomZ = numericParams[2] * unitScaleToMm;
                             }
                             if (numericParams.size() >= 6) {
-                                feat.nomI = numericParams[3];
-                                feat.nomJ = numericParams[4];
-                                feat.nomK = numericParams[5];
+                                double nLen = std::hypot(numericParams[3], std::hypot(numericParams[4], numericParams[5]));
+                                if (nLen > 1e-9) {
+                                    feat.nomI = numericParams[3] / nLen;
+                                    feat.nomJ = numericParams[4] / nLen;
+                                    feat.nomK = numericParams[5] / nLen;
+                                }
                             }
                             if (numericParams.size() >= 7 && (fType == "CIRCLE" || fType == "CYLNDR" || fType == "CYL")) {
                                 feat.nominalDiameter = numericParams[6] * unitScaleToMm;
@@ -365,7 +435,7 @@ namespace OpenCMM {
                         }
                     }
                 }
-                continue;
+                return;
             }
 
             // 9. MEAS/TYPE, F(LABEL), COUNT
@@ -381,13 +451,13 @@ namespace OpenCMM {
                     currentMeasFeatureIdx = featureIndexByLabel[toUpperStr(extractFeatureLabel(fLbl))];
                     insideMeasBlock = true;
                 }
-                continue;
+                return;
             }
 
             // 10. ENDMES
             if (upperLine.rfind("ENDMES", 0) == 0) {
                 insideMeasBlock = false;
-                continue;
+                return;
             }
 
             // 11. PTMEAS/CART, X, Y, Z, I, J, K
@@ -415,8 +485,39 @@ namespace OpenCMM {
                     }
                     prog.features[currentMeasFeatureIdx].points.push_back(pt);
                 }
-                continue;
+                return;
             }
+        };
+
+        try {
+            while (std::getline(stream, rawLine)) {
+                std::string line = stripInlineComment(trimStr(rawLine));
+                if (line.empty()) {
+                    continue;
+                }
+
+                // ISO 22093 / DMIS 5.3 line continuation: trailing '$' (single) or '&'
+                if (line.back() == '&' || line.back() == '$') {
+                    accumulatedLine += trimStr(line.substr(0, line.size() - 1)) + " ";
+                    continue;
+                }
+                if (!accumulatedLine.empty()) {
+                    line = accumulatedLine + line;
+                    accumulatedLine.clear();
+                }
+
+                processLogicalLine(line);
+            }
+
+            if (!accumulatedLine.empty()) {
+                processLogicalLine(accumulatedLine);
+                accumulatedLine.clear();
+            }
+        }
+        catch (const std::exception& e) {
+            prog.valid = false;
+            prog.errorMessage = e.what();
+            return prog;
         }
 
         // Resolve DATDEF feature labels into DmisPlannedFeature::datumLetter and DmisDatumSetRule
@@ -427,9 +528,19 @@ namespace OpenCMM {
             }
         }
         if (prog.datumAlignment.has321Alignment) {
-            prog.datumAlignment.primaryFeatureLabel = prog.datumLetterToFeature[prog.datumAlignment.primaryDatumLetter];
-            prog.datumAlignment.secondaryFeatureLabel = prog.datumLetterToFeature[prog.datumAlignment.secondaryDatumLetter];
-            prog.datumAlignment.tertiaryFeatureLabel = prog.datumLetterToFeature[prog.datumAlignment.tertiaryDatumLetter];
+            auto itA = prog.datumLetterToFeature.find(prog.datumAlignment.primaryDatumLetter);
+            auto itB = prog.datumLetterToFeature.find(prog.datumAlignment.secondaryDatumLetter);
+            auto itC = prog.datumLetterToFeature.find(prog.datumAlignment.tertiaryDatumLetter);
+            if (itA != prog.datumLetterToFeature.end() &&
+                itB != prog.datumLetterToFeature.end() &&
+                itC != prog.datumLetterToFeature.end()) {
+                prog.datumAlignment.primaryFeatureLabel = itA->second;
+                prog.datumAlignment.secondaryFeatureLabel = itB->second;
+                prog.datumAlignment.tertiaryFeatureLabel = itC->second;
+            }
+            else {
+                prog.datumAlignment.has321Alignment = false;
+            }
         }
         else if (prog.datumLetterToFeature.count("A") && prog.datumLetterToFeature.count("B") && prog.datumLetterToFeature.count("C")) {
             prog.datumAlignment.has321Alignment = true;

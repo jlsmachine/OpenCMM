@@ -5,7 +5,7 @@
 
 #include <QString>
 #include <Eigen/Core>
-#include "ui/SettingsDialog.h" // Ensures UnitSystem is known
+#include "core/Units.h"
 
 namespace OpenCMM {
 

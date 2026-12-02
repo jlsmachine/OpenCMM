@@ -84,6 +84,24 @@ namespace OpenCMM {
         setupOverlayHud();
     }
 
+    OcctViewport::~OcctViewport() {
+        m_digitalTwin.clearScene();
+        if (!m_context.IsNull()) {
+            m_context->RemoveAll(Standard_False);
+            m_context.Nullify();
+        }
+        if (!m_view.IsNull()) {
+            m_view->Remove();
+            m_view.Nullify();
+        }
+        if (!m_viewer.IsNull()) {
+            m_viewer.Nullify();
+        }
+        if (!m_graphicDriver.IsNull()) {
+            m_graphicDriver.Nullify();
+        }
+    }
+
     void OcctViewport::setupOverlayHud() {
         m_hudContainer = new QWidget(this);
         // Give the HUD its own native window handle so OpenGL SwapBuffers on the parent HWND never erases it
@@ -1013,50 +1031,80 @@ namespace OpenCMM {
 
     std::vector<CadSurfaceHit> OcctViewport::sampleSelectedCadFace(int numPointsPerRing) {
         std::vector<CadSurfaceHit> hits;
-        if (!hasSelectedCadFace()) return hits;
+        if (!hasSelectedCadFace() || numPointsPerRing < 1) return hits;
 
         const TopoDS_Face& face = m_lastSelectedFace.face;
+        if (face.IsNull()) return hits;
+
         Handle(Geom_Surface) surf = BRep_Tool::Surface(face);
+        if (surf.IsNull()) return hits;
 
-        Handle(Standard_Type) sType = surf->DynamicType();
-        bool isCylinder = (sType == STANDARD_TYPE(Geom_CylindricalSurface));
+        BRepAdaptor_Surface adaptor(face, Standard_True);
+        const GeomAbs_SurfaceType sType = adaptor.GetType();
+        const bool isCylinder = (sType == GeomAbs_Cylinder);
+        const bool isSphere = (sType == GeomAbs_Sphere);
 
-        int numRings = isCylinder ? 3 : 1;
-        double uMin, uMax, vMin, vMax;
+        double uMin = 0.0, uMax = 0.0, vMin = 0.0, vMax = 0.0;
         BRepTools::UVBounds(face, uMin, uMax, vMin, vMax);
 
-        for (int r = 0; r < numRings; ++r) {
-            double v = (numRings > 1)
-                ? (vMin + (0.15 + 0.70 * (static_cast<double>(r) / (numRings - 1))) * (vMax - vMin))
-                : (0.5 * (vMin + vMax));
-            for (int i = 0; i < numPointsPerRing; ++i) {
-                double u = uMin + (static_cast<double>(i) / numPointsPerRing) * (uMax - uMin);
-                GeomLProp_SLProps props(surf, u, v, 1, 1e-6);
-                if (props.IsNormalDefined()) {
-                    gp_Pnt pt = props.Value();
-                    gp_Dir norm = props.Normal();
-                    if (face.Orientation() == TopAbs_REVERSED) {
-                        norm.Reverse();
-                    }
-                    CadSurfaceHit hit;
-                    hit.success = true;
-                    hit.surfacePoint = pt;
-                    hit.surfaceNormal = norm;
-                    hits.push_back(hit);
+        BRepTopAdaptor_FClass2d classifier(face, 1e-6);
+
+        auto tryAddSample = [&](double u, double v) {
+            const TopAbs_State st = classifier.Perform(gp_Pnt2d(u, v));
+            if (st != TopAbs_IN && st != TopAbs_ON) return;
+
+            GeomLProp_SLProps props(surf, u, v, 1, 1e-6);
+            if (props.IsNormalDefined()) {
+                gp_Pnt pt = props.Value();
+                gp_Dir norm = props.Normal();
+                if (face.Orientation() == TopAbs_REVERSED) {
+                    norm.Reverse();
+                }
+                CadSurfaceHit hit;
+                hit.success = true;
+                hit.surfacePoint = pt;
+                hit.surfaceNormal = norm;
+                hits.push_back(hit);
+            }
+        };
+
+        if (isCylinder || isSphere) {
+            const int numRings = 3;
+            for (int r = 0; r < numRings; ++r) {
+                const double v = vMin + (0.15 + 0.70 * (static_cast<double>(r) / (numRings - 1))) * (vMax - vMin);
+                for (int i = 0; i < numPointsPerRing; ++i) {
+                    const double u = uMin + ((static_cast<double>(i) + 0.5) / numPointsPerRing) * (uMax - uMin);
+                    tryAddSample(u, v);
                 }
             }
         }
+        else {
+            // 2D inset grid so planar/freeform faces get non-collinear interior samples
+            const int cols = std::max(2, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(numPointsPerRing)))));
+            const int rows = std::max(2, (numPointsPerRing + cols - 1) / cols);
+            for (int r = 0; r < rows; ++r) {
+                const double tv = (rows > 1) ? (0.15 + 0.70 * (static_cast<double>(r) / (rows - 1))) : 0.5;
+                const double v = vMin + tv * (vMax - vMin);
+                for (int c = 0; c < cols; ++c) {
+                    const double tu = (cols > 1) ? (0.15 + 0.70 * (static_cast<double>(c) / (cols - 1))) : 0.5;
+                    const double u = uMin + tu * (uMax - uMin);
+                    tryAddSample(u, v);
+                }
+            }
+        }
+
         return hits;
     }
 
     void OcctViewport::mousePressEvent(QMouseEvent* event) {
         m_lastMousePos = event->pos();
         m_pressMousePos = event->pos();
+        const double dpr = devicePixelRatioF();
 
         if (event->button() == Qt::LeftButton && !m_view.IsNull()) {
             if (!(event->modifiers() & Qt::ControlModifier)) {
                 m_isRotating = true;
-                m_view->StartRotation(event->pos().x(), event->pos().y());
+                m_view->StartRotation(qRound(event->pos().x() * dpr), qRound(event->pos().y() * dpr));
             }
         }
         else if (event->button() == Qt::RightButton || event->button() == Qt::MiddleButton) {
@@ -1067,8 +1115,12 @@ namespace OpenCMM {
     void OcctViewport::mouseReleaseEvent(QMouseEvent* event) {
         if (event->button() == Qt::LeftButton) {
             m_isRotating = false;
-            if ((event->pos() - m_pressMousePos).manhattanLength() <= 3 && !m_context.IsNull()) {
-                m_context->MoveTo(event->pos().x(), event->pos().y(), m_view, Standard_False);
+            if ((event->pos() - m_pressMousePos).manhattanLength() <= 3 && !m_context.IsNull() && !m_view.IsNull()) {
+                const double dpr = devicePixelRatioF();
+                const int px = qRound(event->pos().x() * dpr);
+                const int py = qRound(event->pos().y() * dpr);
+
+                m_context->MoveTo(px, py, m_view, Standard_False);
                 m_context->SelectDetected();
                 m_view->Redraw();
                 if (m_hudContainer) m_hudContainer->update();
@@ -1081,7 +1133,7 @@ namespace OpenCMM {
                     }
 
                     if ((event->modifiers() & Qt::ControlModifier) && m_surfaceHitCallback) {
-                        CadSurfaceHit hit = pickSurfacePointOnSelectedFace(event->pos().x(), event->pos().y());
+                        CadSurfaceHit hit = pickSurfacePointOnSelectedFace(px, py);
                         if (hit.success) {
                             m_surfaceHitCallback(hit);
                         }
@@ -1100,22 +1152,24 @@ namespace OpenCMM {
         }
 
         const QPoint pos = event->pos();
-        const int dx = pos.x() - m_lastMousePos.x();
-        const int dy = pos.y() - m_lastMousePos.y();
+        const double dpr = devicePixelRatioF();
+        const int dx = qRound((pos.x() - m_lastMousePos.x()) * dpr);
+        const int dy = qRound((pos.y() - m_lastMousePos.y()) * dpr);
         m_lastMousePos = pos;
 
+        const int px = qRound(pos.x() * dpr);
+        const int py = qRound(pos.y() * dpr);
+
         if (m_isRotating) {
-            m_view->Rotation(pos.x(), pos.y());
-            m_view->Redraw();
+            m_view->Rotation(px, py);
             if (m_hudContainer) m_hudContainer->update();
         }
         else if (m_isPanning) {
             m_view->Pan(dx, -dy);
-            m_view->Redraw();
             if (m_hudContainer) m_hudContainer->update();
         }
         else {
-            m_context->MoveTo(pos.x(), pos.y(), m_view, Standard_True);
+            m_context->MoveTo(px, py, m_view, Standard_True);
         }
     }
 
@@ -1124,7 +1178,6 @@ namespace OpenCMM {
             const double steps = event->angleDelta().y() / 120.0;
             const double zoomFactor = (steps > 0.0) ? (1.0 + steps * 0.15) : (1.0 / (1.0 - steps * 0.15));
             m_view->SetZoom(zoomFactor, Standard_True);
-            m_view->Redraw();
             if (m_hudContainer) {
                 m_hudContainer->raise();
                 m_hudContainer->update();
@@ -1151,15 +1204,17 @@ namespace OpenCMM {
 
         m_context->Display(ais, dispMode, -1, Standard_False);
         m_fittedFeatureShapes.push_back({ featureId, ais, color });
-        m_view->Redraw();
+        if (!m_view.IsNull()) m_view->Redraw();
     }
 
     void OcctViewport::addFittedPlaneVisual(int featureId,
         double cx, double cy, double cz,
         double nx, double ny, double nz,
         double sizeMm) {
+        gp_Vec nVec(nx, ny, nz);
+        if (nVec.Magnitude() <= 1e-6) nVec = gp_Vec(0.0, 0.0, 1.0);
         gp_Pnt center(cx, cy, cz);
-        gp_Dir normal(nx, ny, nz);
+        gp_Dir normal(nVec);
         gp_Pln pln(center, normal);
 
         const double half = std::max(10.0, sizeMm * 0.5);
@@ -1180,7 +1235,9 @@ namespace OpenCMM {
         double nx, double ny, double nz,
         double radiusMm) {
         if (radiusMm <= 1e-4) return;
-        gp_Ax2 ax(gp_Pnt(cx, cy, cz), gp_Dir(nx, ny, nz));
+        gp_Vec nVec(nx, ny, nz);
+        if (nVec.Magnitude() <= 1e-6) nVec = gp_Vec(0.0, 0.0, 1.0);
+        gp_Ax2 ax(gp_Pnt(cx, cy, cz), gp_Dir(nVec));
         gp_Circ circ(ax, radiusMm);
 
         TopoDS_Edge edge = BRepBuilderAPI_MakeEdge(circ);
@@ -1228,7 +1285,10 @@ namespace OpenCMM {
         gp_Vec tVec(tx, ty, tz);
         // Project major axis onto plane normal to guarantee orthogonality
         tVec = tVec - nVec.Normalized().Multiplied(tVec.Dot(nVec.Normalized()));
-        if (tVec.Magnitude() <= 1e-6) tVec = gp_Vec(1.0, 0.0, 0.0);
+        if (tVec.Magnitude() <= 1e-6) {
+            gp_Vec ref = (std::abs(nDir.X()) < 0.9) ? gp_Vec(1.0, 0.0, 0.0) : gp_Vec(0.0, 1.0, 0.0);
+            tVec = ref.Crossed(gp_Vec(nDir));
+        }
         gp_Dir tDir(tVec);
         gp_Dir wDir = nDir.Crossed(tDir);
 
@@ -1325,6 +1385,27 @@ namespace OpenCMM {
         m_context->UpdateCurrentViewer();
     }
 
+    void OcctViewport::removeFittedFeature(int featureId) {
+        if (m_context.IsNull()) return;
+        bool removed = false;
+        auto it = m_fittedFeatureShapes.begin();
+        while (it != m_fittedFeatureShapes.end()) {
+            if (it->featureId == featureId) {
+                if (!it->shape.IsNull()) {
+                    m_context->Remove(it->shape, Standard_False);
+                }
+                it = m_fittedFeatureShapes.erase(it);
+                removed = true;
+            }
+            else {
+                ++it;
+            }
+        }
+        if (removed) {
+            m_context->UpdateCurrentViewer();
+        }
+    }
+
     void OcctViewport::clearFittedFeatures() {
         if (m_context.IsNull()) return;
         for (const auto& entry : m_fittedFeatureShapes) {
@@ -1392,17 +1473,32 @@ namespace OpenCMM {
     }
     void OcctViewport::setProbeCollisionState(bool collision, bool warning) {
         if (m_context.IsNull() || m_probeRuby.IsNull()) return;
+        if (collision == m_lastProbeCollision && warning == m_lastProbeWarning) return;
+        m_lastProbeCollision = collision;
+        m_lastProbeWarning = warning;
 
         if (collision) {
-            m_probeRuby->SetColor(Quantity_NOC_RED);
+            m_probeRuby->SetColor(Quantity_NOC_MAGENTA1);
+            if (!m_probeStem.IsNull()) {
+                m_probeStem->SetColor(Quantity_NOC_RED);
+            }
         }
         else if (warning) {
             m_probeRuby->SetColor(Quantity_NOC_ORANGE);
+            if (!m_probeStem.IsNull()) {
+                m_probeStem->SetColor(Quantity_NOC_ORANGE);
+            }
         }
         else {
-            m_probeRuby->SetColor(Quantity_NOC_RED); // Normal probe ruby red
+            m_probeRuby->SetColor(Quantity_NOC_RED); // Normal ruby tip
+            if (!m_probeStem.IsNull()) {
+                m_probeStem->SetColor(Quantity_Color(0.75, 0.78, 0.82, Quantity_TOC_RGB)); // Normal stainless stem
+            }
         }
         m_context->Redisplay(m_probeRuby, Standard_False);
+        if (!m_probeStem.IsNull()) {
+            m_context->Redisplay(m_probeStem, Standard_False);
+        }
         m_context->UpdateCurrentViewer();
     }
     void OcctViewport::focusCameraOnTarget(double targetX, double targetY, double targetZ,

@@ -16,12 +16,19 @@
 #include <Eigen/SVD>
 #include <Eigen/Dense>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepPrimAPI_MakeSphere.hxx>
-#include <QString>
+#include <BRepPrimAPI_MakeCylinder.hxx>
+#include <BRep_Builder.hxx>
+#include <TopoDS_Compound.hxx>
+#include <gp_Ax2.hxx>
+#include <gp_Dir.hxx>
 
 namespace OpenCMM {
 
@@ -534,117 +541,237 @@ namespace OpenCMM {
         const Eigen::Vector3d* initialAxisHint
     ) {
         CylinderFitResult res;
-        if (hits.size() < 5) return res;
+        const size_t n = hits.size();
+        if (n < 5) return res;
 
-        // 1. Apply stylus probe compensation
-        std::vector<Eigen::Vector3d> compHits;
-        compHits.reserve(hits.size());
-        for (size_t i = 0; i < hits.size(); ++i) {
-            Eigen::Vector3d pt = hits[i];
-            if (compMode != ProbeCompMode::Uncompensated && probeRadius > 0.0) {
-                // Estimate local outward normal from centroid
-                Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
-                for (const auto& h : hits) centroid += h;
-                centroid /= static_cast<double>(hits.size());
-                Eigen::Vector3d radialDir = (pt - centroid);
-                radialDir.z() = 0.0; // Assume mostly vertical or horizontal cylinder axis
-                if (radialDir.norm() > 1e-6) {
-                    radialDir.normalize();
-                    double sign = (compMode == ProbeCompMode::Internal) ? 1.0 : -1.0;
-                    pt += sign * probeRadius * radialDir;
-                }
-            }
-            compHits.push_back(pt);
+        Eigen::Vector3d meanPt = Eigen::Vector3d::Zero();
+        for (const auto& h : hits) {
+            if (!h.allFinite()) return res;
+            meanPt += h;
         }
+        meanPt /= static_cast<double>(n);
 
-        // 2. Compute centroid and initial axis via PCA (Principal Component Analysis)
-        Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
-        for (const auto& p : compHits) centroid += p;
-        centroid /= static_cast<double>(compHits.size());
-
+        // Build PCA eigenvectors as candidate initial cylinder axes
         Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
-        for (const auto& p : compHits) {
-            Eigen::Vector3d diff = p - centroid;
+        for (const auto& h : hits) {
+            Eigen::Vector3d diff = h - meanPt;
             cov += diff * diff.transpose();
         }
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
-        Eigen::Vector3d axis = eig.eigenvectors().col(2).normalized(); // eigenvector with largest eigenvalue
-        if (initialAxisHint && initialAxisHint->norm() > 1e-6) {
-            axis = initialAxisHint->normalized();
-            if (axis.dot(eig.eigenvectors().col(2)) < 0.0) axis = -axis;
+        if (eig.info() != Eigen::Success) return res;
+
+        std::vector<Eigen::Vector3d> candidateAxes;
+        candidateAxes.reserve(4);
+        if (initialAxisHint && initialAxisHint->allFinite() && initialAxisHint->norm() > 1e-6) {
+            candidateAxes.push_back(initialAxisHint->normalized());
         }
+        // Try largest (tall cylinder), smallest (short/wide bore), and middle eigenvectors
+        candidateAxes.push_back(eig.eigenvectors().col(2).normalized());
+        candidateAxes.push_back(eig.eigenvectors().col(0).normalized());
+        candidateAxes.push_back(eig.eigenvectors().col(1).normalized());
 
-        // Initial radius estimate
-        double sumR = 0.0;
-        for (const auto& p : compHits) {
-            Eigen::Vector3d d = (p - centroid) - ((p - centroid).dot(axis)) * axis;
-            sumR += d.norm();
-        }
-        double radius = sumR / static_cast<double>(compHits.size());
+        auto makeOrthonormalBasis = [](const Eigen::Vector3d& axis, Eigen::Vector3d& u, Eigen::Vector3d& v) {
+            Eigen::Vector3d ref = (std::abs(axis.z()) < 0.9)
+                ? Eigen::Vector3d::UnitZ()
+                : Eigen::Vector3d::UnitX();
+            u = ref.cross(axis).normalized();
+            v = axis.cross(u).normalized();
+        };
 
-        // 3. Gauss-Newton Iterative Refinement for Cylinder (Axis point P0, direction V, radius R)
-        // Parameter vector: [P0x, P0y, P0z, Vx, Vy, R] (6 degrees of freedom, V is unit constrained)
-        Eigen::Vector3d p0 = centroid;
-
-        for (int iter = 0; iter < 15; ++iter) {
-            Eigen::MatrixXd J(compHits.size(), 6);
-            Eigen::VectorXd F(compHits.size());
-
-            for (size_t i = 0; i < compHits.size(); ++i) {
-                const Eigen::Vector3d& p = compHits[i];
+        auto evalCost = [&](const Eigen::Vector3d& p0, const Eigen::Vector3d& axis, double radius) -> double {
+            double sumSq = 0.0;
+            for (const auto& p : hits) {
                 Eigen::Vector3d d = p - p0;
-                Eigen::Vector3d cross = d.cross(axis);
-                double distToAxis = cross.norm();
-                double r_i = distToAxis;
+                Eigen::Vector3d radial = d - d.dot(axis) * axis;
+                double err = radial.norm() - radius;
+                sumSq += err * err;
+            }
+            return 0.5 * sumSq;
+        };
 
-                F(i) = r_i - radius;
+        bool foundAny = false;
+        double bestCost = std::numeric_limits<double>::max();
+        Eigen::Vector3d bestP0 = meanPt;
+        Eigen::Vector3d bestAxis = Eigen::Vector3d::UnitZ();
+        double bestRawRadius = 0.0;
 
-                if (distToAxis < 1e-9) continue;
+        for (const auto& seedAxis : candidateAxes) {
+            Eigen::Vector3d axis = seedAxis.normalized();
+            Eigen::Vector3d u0, v0;
+            makeOrthonormalBasis(axis, u0, v0);
 
-                // Partial derivatives w.r.t p0 (dx, dy, dz), axis (vx, vy), and radius (R)
-                // d(dist)/dp0 = - (axis x cross) / distToAxis
-                Eigen::Vector3d d_p0 = -(axis.cross(cross)) / distToAxis;
-                // d(dist)/d(axis) = (d x cross) / distToAxis
-                Eigen::Vector3d d_axis = (d.cross(cross)) / distToAxis;
+            // Initial center & radius via 2D algebraic circle fit in plane perpendicular to seed axis
+            Eigen::MatrixXd A(n, 3);
+            Eigen::VectorXd b(n);
+            for (size_t i = 0; i < n; ++i) {
+                Eigen::Vector3d rel = hits[i] - meanPt;
+                double x = rel.dot(u0);
+                double y = rel.dot(v0);
+                A(i, 0) = 2.0 * x;
+                A(i, 1) = 2.0 * y;
+                A(i, 2) = 1.0;
+                b(i) = x * x + y * y;
+            }
+            Eigen::Vector3d sol = A.colPivHouseholderQr().solve(b);
+            Eigen::Vector3d p0 = meanPt;
+            double radius = 0.0;
+            double rSq = sol(2) + sol(0) * sol(0) + sol(1) * sol(1);
+            if (sol.allFinite() && rSq > 1e-9) {
+                p0 = meanPt + sol(0) * u0 + sol(1) * v0;
+                radius = std::sqrt(rSq);
+            }
+            else {
+                double sumR = 0.0;
+                for (const auto& p : hits) {
+                    Eigen::Vector3d d = p - meanPt;
+                    sumR += (d - d.dot(axis) * axis).norm();
+                }
+                radius = sumR / static_cast<double>(n);
+            }
+            if (!std::isfinite(radius) || radius <= 1e-6) continue;
 
-                J(i, 0) = d_p0.x();
-                J(i, 1) = d_p0.y();
-                J(i, 2) = d_p0.z();
-                J(i, 3) = d_axis.x();
-                J(i, 4) = d_axis.y();
-                J(i, 5) = -1.0; // w.r.t radius R
+            // Minimal 5-DOF Levenberg-Marquardt refinement: [dp_u, dp_v, d_alpha, d_beta, dR]
+            double lambda = 1e-3;
+            double curCost = evalCost(p0, axis, radius);
+
+            for (int iter = 0; iter < 50; ++iter) {
+                // Constrain p0 to the plane through meanPt perpendicular to axis (removes axial gauge DOF)
+                p0 -= (p0 - meanPt).dot(axis) * axis;
+
+                Eigen::Vector3d u, v;
+                makeOrthonormalBasis(axis, u, v);
+
+                Eigen::MatrixXd J = Eigen::MatrixXd::Zero(n, 5);
+                Eigen::VectorXd F(n);
+
+                for (size_t i = 0; i < n; ++i) {
+                    Eigen::Vector3d d = hits[i] - p0;
+                    double x = d.dot(u);
+                    double y = d.dot(v);
+                    double z = d.dot(axis);
+                    double r_i = std::hypot(x, y);
+                    F(i) = r_i - radius;
+
+                    if (r_i > 1e-9) {
+                        const double invR = 1.0 / r_i;
+                        J(i, 0) = -x * invR;       // d(r)/d(dp_u)
+                        J(i, 1) = -y * invR;       // d(r)/d(dp_v)
+                        J(i, 2) = -x * z * invR;   // d(r)/d(d_alpha)
+                        J(i, 3) = -y * z * invR;   // d(r)/d(d_beta)
+                        J(i, 4) = -1.0;            // d(F)/d(dR)
+                    }
+                }
+
+                Eigen::Matrix<double, 5, 5> H = J.transpose() * J;
+                Eigen::Matrix<double, 5, 1> g = J.transpose() * F;
+
+                bool accepted = false;
+                for (int lmTry = 0; lmTry < 10; ++lmTry) {
+                    Eigen::Matrix<double, 5, 5> H_damped = H;
+                    for (int k = 0; k < 5; ++k) {
+                        H_damped(k, k) += lambda * std::max(1.0, H(k, k));
+                    }
+
+                    Eigen::Matrix<double, 5, 1> delta = H_damped.ldlt().solve(-g);
+                    if (!delta.allFinite()) {
+                        lambda *= 10.0;
+                        continue;
+                    }
+
+                    Eigen::Vector3d p0Try = p0 + delta(0) * u + delta(1) * v;
+                    Eigen::Vector3d axisRaw = axis + delta(2) * u + delta(3) * v;
+                    double axisNorm = axisRaw.norm();
+                    double rTry = radius + delta(4);
+                    if (axisNorm < 1e-9 || rTry <= 1e-6 || !std::isfinite(rTry)) {
+                        lambda *= 10.0;
+                        continue;
+                    }
+                    Eigen::Vector3d axisTry = axisRaw / axisNorm;
+
+                    double tryCost = evalCost(p0Try, axisTry, rTry);
+                    if (tryCost < curCost) {
+                        p0 = p0Try;
+                        axis = axisTry;
+                        radius = rTry;
+                        curCost = tryCost;
+                        lambda = std::max(1e-9, lambda * 0.3);
+                        accepted = true;
+                        if (delta.norm() < 1e-9) {
+                            iter = 50; // Converged
+                        }
+                        break;
+                    }
+                    else {
+                        lambda = std::min(1e9, lambda * 5.0);
+                    }
+                }
+
+                if (!accepted && lambda >= 1e8) break;
             }
 
-            Eigen::VectorXd delta = (J.transpose() * J).ldlt().solve(-J.transpose() * F);
-            p0 += Eigen::Vector3d(delta(0), delta(1), delta(2));
-            axis += Eigen::Vector3d(delta(3), delta(4), 0.0);
-            axis.normalize();
-            radius += delta(5);
-
-            if (delta.norm() < 1e-7) break;
+            if (std::isfinite(curCost) && std::isfinite(radius) && radius > 1e-6 && curCost < bestCost) {
+                bestCost = curCost;
+                bestP0 = p0;
+                bestAxis = axis;
+                bestRawRadius = radius;
+                foundAny = true;
+            }
         }
 
-        // 4. Compute Form Error (Cylindricity: max_r - min_r)
+        if (!foundAny) return res;
+
+        // Apply stylus probe radius compensation after fitting probe-center cylinder
+        double finalRadius = bestRawRadius;
+        if (compMode == ProbeCompMode::External) {
+            finalRadius = bestRawRadius - probeRadius;
+        }
+        else if (compMode == ProbeCompMode::Internal) {
+            finalRadius = bestRawRadius + probeRadius;
+        }
+        if (!std::isfinite(finalRadius) || finalRadius <= 0.0) return res;
+
+        // Canonicalize axis orientation
+        if (initialAxisHint && initialAxisHint->allFinite() && initialAxisHint->norm() > 1e-6) {
+            if (bestAxis.dot(initialAxisHint->normalized()) < 0.0) {
+                bestAxis = -bestAxis;
+            }
+        }
+        else {
+            if (bestAxis.z() < -1e-6 ||
+                (std::abs(bestAxis.z()) <= 1e-6 && bestAxis.y() < -1e-6) ||
+                (std::abs(bestAxis.z()) <= 1e-6 && std::abs(bestAxis.y()) <= 1e-6 && bestAxis.x() < 0.0)) {
+                bestAxis = -bestAxis;
+            }
+        }
+
+        // Center p0 at the axial midpoint of the hits and compute form error
+        double minZ = std::numeric_limits<double>::max();
+        double maxZ = std::numeric_limits<double>::lowest();
         double minR = std::numeric_limits<double>::max();
         double maxR = std::numeric_limits<double>::lowest();
         double sqSum = 0.0;
 
-        for (const auto& p : compHits) {
-            Eigen::Vector3d d = (p - p0) - ((p - p0).dot(axis)) * axis;
-            double r = d.norm();
+        for (const auto& p : hits) {
+            Eigen::Vector3d d = p - bestP0;
+            double zProj = d.dot(bestAxis);
+            minZ = std::min(minZ, zProj);
+            maxZ = std::max(maxZ, zProj);
+            double r = (d - zProj * bestAxis).norm();
             minR = std::min(minR, r);
             maxR = std::max(maxR, r);
-            double err = r - radius;
+            double err = r - bestRawRadius;
             sqSum += err * err;
         }
 
+        bestP0 += 0.5 * (minZ + maxZ) * bestAxis;
+
         res.success = true;
-        res.center = p0;
-        res.axis = axis;
-        res.radius = radius;
-        res.diameter = radius * 2.0;
+        res.center = bestP0;
+        res.axis = bestAxis;
+        res.radius = finalRadius;
+        res.diameter = finalRadius * 2.0;
         res.cylindricity = maxR - minR;
-        res.rmsError = std::sqrt(sqSum / static_cast<double>(compHits.size()));
+        res.rmsError = std::sqrt(sqSum / static_cast<double>(n));
         return res;
     }
 
@@ -715,14 +842,125 @@ namespace OpenCMM {
             compOffset = -probeRadiusMm;
         }
 
-        // If probing approached from the opposite side of a single-sided sheet, flip sign
-        if (signedCenterDist < 0.0 && compMode == ProbeCompMode::External && std::abs(signedCenterDist) >= 0.5 * probeRadiusMm) {
-            signedCenterDist = std::abs(signedCenterDist);
-        }
-
         res.signedDeviationMm = signedCenterDist - compOffset;
         res.success = true;
         return res;
+    }
+
+    CollisionCheckResult MetrologyMath::checkProbeCollision(
+        const Eigen::Vector3d& probePosition,
+        const ProbeStemGeometry& probeGeom,
+        const TopoDS_Shape& cadShape,
+        double safetyWarningThresholdMm,
+        double collisionThresholdMm) {
+
+        CollisionCheckResult result;
+        if (cadShape.IsNull() || !probePosition.allFinite()) {
+            result.minDistanceMm = 1e9;
+            return result;
+        }
+
+        const double rTip = std::max(0.1, probeGeom.tipRadiusMm);
+        const bool hasStem = (probeGeom.stemRadiusMm > 0.05 && probeGeom.stemLengthMm > 0.1);
+        Eigen::Vector3d stemDir = (probeGeom.stemAxisDir.allFinite() && probeGeom.stemAxisDir.norm() > 1e-6)
+            ? probeGeom.stemAxisDir.normalized()
+            : Eigen::Vector3d::UnitZ();
+
+        // 1. Broad-Phase Bounding Box Pre-Check (covers ruby tip and optional stylus shank)
+        Bnd_Box cadBox;
+        BRepBndLib::Add(cadShape, cadBox);
+        if (cadBox.IsVoid()) {
+            return result;
+        }
+
+        double cxmin, cymin, czmin, cxmax, cymax, czmax;
+        cadBox.Get(cxmin, cymin, czmin, cxmax, cymax, czmax);
+
+        Eigen::Vector3d pMin = probePosition - Eigen::Vector3d::Constant(rTip);
+        Eigen::Vector3d pMax = probePosition + Eigen::Vector3d::Constant(rTip);
+        if (hasStem) {
+            const Eigen::Vector3d stemEnd = probePosition + stemDir * (rTip * 0.8 + probeGeom.stemLengthMm);
+            const Eigen::Vector3d stemPad = Eigen::Vector3d::Constant(probeGeom.stemRadiusMm);
+            pMin = pMin.cwiseMin(stemEnd - stemPad);
+            pMax = pMax.cwiseMax(stemEnd + stemPad);
+        }
+
+        double dx = std::max({ 0.0, cxmin - pMax.x(), pMin.x() - cxmax });
+        double dy = std::max({ 0.0, cymin - pMax.y(), pMin.y() - cymax });
+        double dz = std::max({ 0.0, czmin - pMax.z(), pMin.z() - czmax });
+        double approxDist = std::hypot(dx, std::hypot(dy, dz));
+
+        if (approxDist > safetyWarningThresholdMm) {
+            result.minDistanceMm = approxDist;
+            return result; // Safely outside warning envelope
+        }
+
+        // 2. Narrow-Phase Exact Distance Check (Ruby Sphere + Optional Stylus Shank vs. CAD Shape)
+        try {
+            double minDist = 1e9;
+            bool stemIsClosest = false;
+
+            TopoDS_Shape probeSphere = BRepPrimAPI_MakeSphere(
+                gp_Pnt(probePosition.x(), probePosition.y(), probePosition.z()),
+                rTip
+            ).Shape();
+
+            BRepExtrema_DistShapeShape tipExtrema(probeSphere, cadShape);
+            if (tipExtrema.IsDone() && tipExtrema.NbSolution() > 0) {
+                minDist = tipExtrema.Value();
+            }
+
+            if (hasStem) {
+                const Eigen::Vector3d stemBase = probePosition + stemDir * (rTip * 0.8);
+                gp_Ax2 stemAx(
+                    gp_Pnt(stemBase.x(), stemBase.y(), stemBase.z()),
+                    gp_Dir(stemDir.x(), stemDir.y(), stemDir.z())
+                );
+                TopoDS_Shape stemCyl = BRepPrimAPI_MakeCylinder(
+                    stemAx,
+                    probeGeom.stemRadiusMm,
+                    probeGeom.stemLengthMm
+                ).Shape();
+
+                BRepExtrema_DistShapeShape stemExtrema(stemCyl, cadShape);
+                if (stemExtrema.IsDone() && stemExtrema.NbSolution() > 0) {
+                    double stemDist = stemExtrema.Value();
+                    if (stemDist < minDist) {
+                        minDist = stemDist;
+                        stemIsClosest = true;
+                    }
+                }
+            }
+
+            if (minDist < 1e8) {
+                result.minDistanceMm = minDist;
+                auto formatMm = [](double v) {
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(3) << v;
+                    return oss.str();
+                };
+
+                if (result.minDistanceMm <= collisionThresholdMm) {
+                    result.collision = true;
+                    result.message = std::string(stemIsClosest
+                        ? "COLLISION DETECTED (Stylus Shank)! Clearance: "
+                        : "COLLISION DETECTED! Probe clearance: ")
+                        + formatMm(result.minDistanceMm) + " mm";
+                }
+                else if (result.minDistanceMm <= safetyWarningThresholdMm) {
+                    result.warningProximity = true;
+                    result.message = std::string(stemIsClosest
+                        ? "Proximity Warning (Stylus Shank): "
+                        : "Proximity Warning: Probe is ")
+                        + formatMm(result.minDistanceMm) + " mm from CAD surface";
+                }
+            }
+        }
+        catch (...) {
+            // Preserve safe default result if OCCT geometry query fails
+        }
+
+        return result;
     }
 
     CollisionCheckResult MetrologyMath::checkProbeCollision(
@@ -732,70 +970,15 @@ namespace OpenCMM {
         double safetyWarningThresholdMm,
         double collisionThresholdMm) {
 
-        CollisionCheckResult result;
-        if (cadShape.IsNull()) {
-            result.minDistanceMm = 1e9;
-            return result;
-        }
-
-        // 1. Broad-Phase Bounding Box Pre-Check
-        Bnd_Box cadBox;
-        BRepBndLib::Add(cadShape, cadBox);
-
-        if (cadBox.IsVoid()) {
-            return result;
-        }
-
-        double xmin, ymin, zmin, xmax, ymax, zmax;
-        cadBox.Get(xmin, ymin, zmin, xmax, ymax, zmax);
-
-        // Expand CAD bounding box by probe radius for safety envelope
-        xmin -= probeRadiusMm; ymin -= probeRadiusMm; zmin -= probeRadiusMm;
-        xmax += probeRadiusMm; ymax += probeRadiusMm; zmax += probeRadiusMm;
-
-        const double px = probePosition.x();
-        const double py = probePosition.y();
-        const double pz = probePosition.z();
-
-        // Quick AABB containment / intersection test
-        const bool insideBox = (px >= xmin && px <= xmax && py >= ymin && py <= ymax && pz >= zmin && pz <= zmax);
-
-        if (!insideBox) {
-            // Rough distance estimation to box exterior
-            double dx = std::max({ 0.0, xmin - px, px - xmax });
-            double dy = std::max({ 0.0, ymin - py, py - ymax });
-            double dz = std::max({ 0.0, zmin - pz, pz - zmax });
-            double approxDist = std::hypot(dx, std::hypot(dy, dz));
-
-            if (approxDist > safetyWarningThresholdMm) {
-                result.minDistanceMm = approxDist;
-                return result; // Safely outside
-            }
-        }
-
-        // 2. Narrow-Phase Exact Distance Check (Probe Sphere vs. CAD Shape)
-        TopoDS_Shape probeSphere = BRepPrimAPI_MakeSphere(
-            gp_Pnt(px, py, pz),
-            std::max(0.1, probeRadiusMm)
-        ).Shape();
-
-        BRepExtrema_DistShapeShape extrema(probeSphere, cadShape);
-        if (extrema.IsDone() && extrema.NbSolution() > 0) {
-            result.minDistanceMm = extrema.Value();
-
-            if (result.minDistanceMm <= collisionThresholdMm) {
-                result.collision = true;
-                result.message = QString("COLLISION DETECTED! Probe clearance: %1 mm")
-                    .arg(result.minDistanceMm, 0, 'f', 3).toStdString();
-            }
-            else if (result.minDistanceMm <= safetyWarningThresholdMm) {
-                result.warningProximity = true;
-                result.message = QString("Proximity Warning: Probe is %1 mm from CAD surface")
-                    .arg(result.minDistanceMm, 0, 'f', 3).toStdString();
-            }
-        }
-
-        return result;
+        ProbeStemGeometry geom;
+        geom.tipRadiusMm = probeRadiusMm;
+        return checkProbeCollision(
+            probePosition,
+            geom,
+            cadShape,
+            safetyWarningThresholdMm,
+            collisionThresholdMm
+        );
     }
 
 } // namespace OpenCMM

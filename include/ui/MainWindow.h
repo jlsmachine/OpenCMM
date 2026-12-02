@@ -43,6 +43,19 @@ namespace OpenCMM {
         Eigen::Vector3d normalVec = Eigen::Vector3d::UnitZ();
     };
 
+    struct StylusProbeDef {
+        QString id = "T1_3MM_L20";
+        QString name = "T1: Ø3.0mm Ruby (L20)";
+        int toolNumber = 1;
+        double nominalTipDiameterMm = 3.0000;
+        double effectiveRadiusMm = 1.5000;
+        double stemDiameterMm = 2.0000;
+        double stemLengthMm = 20.0000;
+        Eigen::Vector3d tipOffsetMm = Eigen::Vector3d::Zero();
+        bool isCalibrated = false;
+        double sphericityLobingMm = 0.0;
+        QString lastCalibratedDate;
+    };
     class MainWindow : public QMainWindow, public IMcpHostBridge {
         Q_OBJECT
     public:
@@ -267,6 +280,11 @@ namespace OpenCMM {
         Eigen::Vector3d m_playbackEndPos = Eigen::Vector3d::Zero();
         bool validateDmisFeaturePath(int featureIndex);
         void tryLoadMcpPlugin();
+        void stopMcpPlugin();
+        void deleteFeatureTreeItem(QTreeWidgetItem* topItem);
+
+        bool m_lastCollisionState = false;
+        bool m_lastWarningState = false;
 
         QPluginLoader* m_mcpPluginLoader = nullptr;
         IMcpServerPlugin* m_mcpPlugin = nullptr;
@@ -312,6 +330,30 @@ namespace OpenCMM {
         void onSaveProjectAsClicked();
         void onOpenProjectClicked();
         void onCustomizeQuickAccessClicked();
+
+        // Stylus & Probe Library
+        std::vector<StylusProbeDef> m_probeLibrary;
+        QString m_activeProbeId = "T1_3MM_L20";
+        double m_activeProbeStemRadiusMm = 1.0;
+        double m_activeProbeStemLengthMm = 20.0;
+        Eigen::Vector3d m_activeProbeOffsetMm = Eigen::Vector3d::Zero();
+        bool m_hasReferenceMasterBallCenter = false;
+        Eigen::Vector3d m_referenceMasterBallCenterMm = Eigen::Vector3d::Zero();
+
+        QComboBox* m_activeProbeDroCombo = nullptr;
+        QComboBox* m_activeProbeRibbonCombo = nullptr;
+        QLabel* m_probeStemInfoLabel = nullptr;
+
+        std::map<int, QString> m_solvedFeatureProbeIds;
+        std::map<std::string, QString> m_plannedFeatureProbeIds;
+
+        void loadProbeLibrary();
+        void saveProbeLibrary() const;
+        void syncProbeSelectors();
+        void setActiveProbeById(const QString& probeId, bool announce = true);
+        const StylusProbeDef* findProbeById(const QString& probeId) const;
+        StylusProbeDef* findProbeByIdMutable(const QString& probeId);
+        void onManageProbeLibraryClicked();
     };
 
 } // namespace OpenCMM
