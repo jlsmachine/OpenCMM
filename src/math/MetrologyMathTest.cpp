@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "math/MetrologyMath.h"
+#include "core/GdtEvaluator.h"
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <cmath>
 #include <iostream>
@@ -125,10 +126,164 @@ int main() {
             "Probe at 0.5mm clearance detects collision");
     }
 
+    // 7. Obround Slot 2D fit (rotated 37 deg, spine = 20 mm, rubyRadius = 4.0 mm -> total length = 28 mm, width = 8 mm)
+    {
+        const double ang = 37.0 * PI / 180.0;
+        const Eigen::Vector3d maj(std::cos(ang), std::sin(ang), 0.0);
+        const Eigen::Vector3d perp(-std::sin(ang), std::cos(ang), 0.0);
+        const Eigen::Vector3d center(15.0, -10.0, 5.0);
+        const double halfSpine = 10.0;
+        const double r = 4.0;
+
+        std::vector<Eigen::Vector3d> slotHits;
+        // Two parallel side walls
+        for (double s : { -8.0, -2.0, 4.0, 9.0 }) {
+            slotHits.push_back(center + s * maj + r * perp);
+            slotHits.push_back(center + s * maj - r * perp);
+        }
+        // Two semicircular end caps
+        const Eigen::Vector3d cPos = center + halfSpine * maj;
+        const Eigen::Vector3d cNeg = center - halfSpine * maj;
+        for (double phi : { -60.0, 0.0, 60.0 }) {
+            const double rad = phi * PI / 180.0;
+            slotHits.push_back(cPos + r * (std::cos(rad) * maj + std::sin(rad) * perp));
+            slotHits.push_back(cNeg + r * (-std::cos(rad) * maj + std::sin(rad) * perp));
+        }
+
+        const Slot2DFitResult fit = MetrologyMath::fitObroundSlot2D(slotHits, Eigen::Vector3d::UnitZ());
+        check(fit.success &&
+            approx(fit.rubyRadius, 4.0, 1e-3) &&
+            approx(fit.spineLength, 20.0, 1e-3) &&
+            (fit.center - center).norm() < 1e-3 &&
+            std::abs(fit.majorAxis.dot(maj)) > 0.9999 &&
+            fit.formError < 1e-3,
+            "Rotated 37 deg obround 2D slot fit converges to exact center, spine, radius, and orientation");
+    }
+
+    // 8. GdtEvaluator: True Position with MMC bonus cap & size out-of-tolerance detection
+    {
+        MeasuredFeature hole;
+        hole.id = 10;
+        hole.name = "Bore_10";
+        hole.kind = FeatureKind::Circle2D;
+        hole.location = { 50.03, 20.04, 0.0 }; // radial err = 0.05 mm -> true pos = 0.10 mm
+        hole.primaryVector = Eigen::Vector3d::UnitZ();
+        hole.diameter = 10.20; // nominal 10.00 +/- 0.05 -> oversize! maxSize=10.05, minSize=9.95, maxBonus=0.10
+
+        GdtCalloutRequest req;
+        req.calloutType = "POSITION";
+        req.targetFeature = hole;
+        req.toleranceMm = 0.05;
+        req.materialCondition = "MMC";
+        req.axesMode = "XY";
+        req.isInternalBore = true;
+        req.nominalSizeMm = 10.00;
+        req.sizePlusTolMm = 0.05;
+        req.sizeMinusTolMm = 0.05;
+        req.hasBasicX = true; req.basicX = 50.0;
+        req.hasBasicY = true; req.basicY = 20.0;
+
+        const GdtCalloutResult res = GdtEvaluator::evaluate(req);
+        check(res.success &&
+            approx(res.actualErrorMm, 0.10, 1e-6) &&
+            approx(res.bonusToleranceMm, 0.10, 1e-6) && // capped at full size tolerance band (0.10), not 0.25!
+            res.sizeOutOfTolerance &&
+            !res.passed, // must FAIL because size is out of tolerance even though pos <= 0.15!
+            "GdtEvaluator caps MMC bonus at full size tolerance band and fails out-of-tolerance size");
+    }
+
+    // 9. GdtEvaluator: Cylinder Perpendicularity uses axial span (40mm), not diameter (10mm)
+    {
+        MeasuredFeature datumPlane;
+        datumPlane.id = 1;
+        datumPlane.kind = FeatureKind::Plane3D;
+        datumPlane.primaryVector = Eigen::Vector3d::UnitZ();
+
+        const double tiltRad = 0.01; // ~0.573 deg
+        MeasuredFeature cyl;
+        cyl.id = 2;
+        cyl.kind = FeatureKind::Cylinder3D;
+        cyl.location = { 0.0, 0.0, 20.0 };
+        cyl.primaryVector = Eigen::Vector3d(std::sin(tiltRad), 0.0, std::cos(tiltRad));
+        cyl.diameter = 10.0;
+        cyl.length = 40.0;
+
+        GdtCalloutRequest req;
+        req.calloutType = "PERP";
+        req.targetFeature = cyl;
+        req.hasDatumFeature = true;
+        req.datumFeature = datumPlane;
+        req.toleranceMm = 0.20;
+
+        const GdtCalloutResult res = GdtEvaluator::evaluate(req);
+        // Expected perpendicularity zone = span * sin(tiltRad) = 40.0 * sin(0.01) ~= 0.40 mm (> 0.20 -> FAIL)
+        check(res.success &&
+            approx(res.evaluatedSpanMm, 40.0, 1e-4) &&
+            approx(res.actualErrorMm, 40.0 * std::sin(tiltRad), 1e-4) &&
+            !res.passed,
+            "GdtEvaluator evaluates cylinder perpendicularity over axial span rather than bore diameter");
+    }
+
+    // 10. GdtEvaluator: Coaxiality on tilted cylinder catches endpoint runout even when midpoints align
+    {
+        MeasuredFeature datumCyl;
+        datumCyl.id = 1;
+        datumCyl.kind = FeatureKind::Cylinder3D;
+        datumCyl.location = { 0.0, 0.0, 0.0 };
+        datumCyl.primaryVector = Eigen::Vector3d::UnitZ();
+        datumCyl.diameter = 20.0;
+        datumCyl.length = 40.0;
+
+        const double tiltRad = 0.01;
+        MeasuredFeature tiltedCyl;
+        tiltedCyl.id = 2;
+        tiltedCyl.kind = FeatureKind::Cylinder3D;
+        tiltedCyl.location = { 0.0, 0.0, 0.0 }; // exact midpoint match!
+        tiltedCyl.primaryVector = Eigen::Vector3d(std::sin(tiltRad), 0.0, std::cos(tiltRad));
+        tiltedCyl.diameter = 12.0;
+        tiltedCyl.length = 40.0; // halfLen = 20 -> end radial offset = 20 * sin(0.01) ~= 0.20 -> coaxiality = 0.40
+
+        GdtCalloutRequest req;
+        req.calloutType = "COAXIALITY";
+        req.targetFeature = tiltedCyl;
+        req.hasDatumFeature = true;
+        req.datumFeature = datumCyl;
+        req.toleranceMm = 0.10;
+
+        const GdtCalloutResult res = GdtEvaluator::evaluate(req);
+        check(res.success &&
+            approx(res.actualErrorMm, 40.0 * std::sin(tiltRad), 1e-4) &&
+            !res.passed,
+            "GdtEvaluator coaxiality checks tilted cylinder endpoints even when midpoints coincide");
+    }
+
+    // 11. GdtEvaluator: Sphere3D rejected for orientation callouts
+    {
+        MeasuredFeature sph;
+        sph.id = 3;
+        sph.kind = FeatureKind::Sphere3D;
+        sph.diameter = 25.4;
+
+        MeasuredFeature datumPlane;
+        datumPlane.id = 1;
+        datumPlane.kind = FeatureKind::Plane3D;
+        datumPlane.primaryVector = Eigen::Vector3d::UnitZ();
+
+        GdtCalloutRequest req;
+        req.calloutType = "PARALLELISM";
+        req.targetFeature = sph;
+        req.hasDatumFeature = true;
+        req.datumFeature = datumPlane;
+
+        const GdtCalloutResult res = GdtEvaluator::evaluate(req);
+        check(!res.success && !res.errorMessage.empty(),
+            "GdtEvaluator rejects unoriented Sphere3D for Parallelism callout");
+    }
+
     if (failures > 0) {
         std::cerr << failures << " MetrologyMath test(s) failed.\n";
         return 1;
     }
-    std::cout << "All MetrologyMath unit tests passed.\n";
+    std::cout << "All MetrologyMath & GdtEvaluator unit tests passed.\n";
     return 0;
 }

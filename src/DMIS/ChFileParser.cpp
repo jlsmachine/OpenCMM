@@ -1,11 +1,12 @@
 // Copyright (C) 2026 JLS Machine LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "dmis/ChFileParser.h"
+#include "DMIS/ChFileParser.h"
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <algorithm>
 
 namespace OpenCMM {
 
@@ -63,12 +64,11 @@ namespace OpenCMM {
                     try {
                         int code = std::stoi(line.substr(0, commaPos));
                         std::string desc = line.substr(commaPos + 1);
-                        // Clean up quotes around description if present
-                        if (!desc.empty() && desc.front() == '\'') {
-                            desc = desc.substr(1);
-                        }
-                        if (!desc.empty() && desc.back() == '\'') {
-                            desc.pop_back();
+                        // Trim whitespace around description BEFORE stripping enclosing quotes
+                        desc.erase(desc.begin(), std::find_if(desc.begin(), desc.end(), [](unsigned char ch) { return !std::isspace(ch); }));
+                        desc.erase(std::find_if(desc.rbegin(), desc.rend(), [](unsigned char ch) { return !std::isspace(ch); }).base(), desc.end());
+                        if (desc.size() >= 2 && desc.front() == '\'' && desc.back() == '\'') {
+                            desc = desc.substr(1, desc.size() - 2);
                         }
 
                         if (parsingAlgDefs) {

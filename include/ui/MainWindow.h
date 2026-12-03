@@ -24,38 +24,28 @@
 #include <string>
 #include <QPluginLoader>
 
-#include "mcp/IMcpPlugin.h"
+#include "MCP/IMcpPlugin.h"
 #include "hal/PicoSerialController.h"
 #include "math/MetrologyMath.h"
-#include "dmis/DMIS53Parser.h"
+#include "DMIS/DMIS53Parser.h"
 #include "core/Units.h"
-#include "dmis/DmisParser.h" // Or the exact header file where DmisFeatureData is declared
+#include "core/ProbeLibrary.h"
+#include "export/InspectionReportExporter.h"
 
 
 namespace OpenCMM {
+
+    inline constexpr int ROLE_ACTUAL_MM = Qt::UserRole + 1;
+    inline constexpr int ROLE_HAS_NOMINAL = Qt::UserRole + 2;
+    inline constexpr int ROLE_NOMINAL_MM = Qt::UserRole + 3;
+    inline constexpr int ROLE_PLUS_TOL_MM = Qt::UserRole + 4;
+    inline constexpr int ROLE_MINUS_TOL_MM = Qt::UserRole + 5;
+    inline constexpr int ROLE_FEATURE_ID = Qt::UserRole + 6;
 
     class OcctViewport;
     struct CadFaceInfo;
     struct CadSurfaceHit;
 
-    struct DmisRecordedHit {
-        Eigen::Vector3d surfacePt = Eigen::Vector3d::Zero();
-        Eigen::Vector3d normalVec = Eigen::Vector3d::UnitZ();
-    };
-
-    struct StylusProbeDef {
-        QString id = "T1_3MM_L20";
-        QString name = "T1: Ø3.0mm Ruby (L20)";
-        int toolNumber = 1;
-        double nominalTipDiameterMm = 3.0000;
-        double effectiveRadiusMm = 1.5000;
-        double stemDiameterMm = 2.0000;
-        double stemLengthMm = 20.0000;
-        Eigen::Vector3d tipOffsetMm = Eigen::Vector3d::Zero();
-        bool isCalibrated = false;
-        double sphericityLobingMm = 0.0;
-        QString lastCalibratedDate;
-    };
     class MainWindow : public QMainWindow, public IMcpHostBridge {
         Q_OBJECT
     public:
@@ -178,10 +168,12 @@ namespace OpenCMM {
         void assignFeatureAsDatum(int featureId, const QString& datumLetter, bool autoSolve321);
         bool tryAutoSolve321Alignment(bool showFailureDialog);
 
-        void startDmisGuidedFeature(int featureIndex);
+        void startDmisGuidedFeature(int featureIndex, bool interactive = true);
         void updateDmisTargetVisuals();
         void stopDmisAutoRun();
-        bool writeDmisProgramToFile(const QString& filePath, const QString& partName);
+        std::vector<ReportRow> collectInspectionReportRows() const;
+        DmisExportContext buildDmisExportContext(const QString& partName) const;
+        bool writeDmisProgramToFile(const QString& filePath, const QString& partName, bool interactive = true);
 
         PicoSerialController* m_controller = nullptr;
         OcctViewport* m_viewport = nullptr;
@@ -332,7 +324,7 @@ namespace OpenCMM {
         void onCustomizeQuickAccessClicked();
 
         // Stylus & Probe Library
-        std::vector<StylusProbeDef> m_probeLibrary;
+        ProbeLibrary m_probeLibrary;
         QString m_activeProbeId = "T1_3MM_L20";
         double m_activeProbeStemRadiusMm = 1.0;
         double m_activeProbeStemLengthMm = 20.0;

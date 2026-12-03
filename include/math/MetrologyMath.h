@@ -62,6 +62,21 @@ namespace OpenCMM {
         double circularity = 0.0;
     };
 
+    struct DmisRecordedHit {
+        Eigen::Vector3d surfacePt = Eigen::Vector3d::Zero();
+        Eigen::Vector3d normalVec = Eigen::Vector3d::UnitZ();
+    };
+
+    struct Slot2DFitResult {
+        bool success = false;
+        Eigen::Vector3d center = Eigen::Vector3d::Zero();
+        Eigen::Vector3d normal = Eigen::Vector3d::UnitZ();
+        Eigen::Vector3d majorAxis = Eigen::Vector3d::UnitX();
+        double rubyRadius = 0.0;
+        double spineLength = 0.0;
+        double formError = 0.0;
+    };
+
     struct Line2DFitResult {
         bool success = false;
         Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
@@ -171,6 +186,11 @@ namespace OpenCMM {
             double probeRadiusMm = 0.0,
             ProbeCompMode compMode = ProbeCompMode::External,
             const Eigen::Vector3d* approachRefPoint = nullptr
+        );
+
+        static Slot2DFitResult fitObroundSlot2D(
+            const std::vector<Eigen::Vector3d>& hits,
+            const Eigen::Vector3d& planeNormal
         );
 
         static FeatureRelationResult computeFeatureRelation(

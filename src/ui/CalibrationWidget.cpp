@@ -66,6 +66,10 @@ namespace OpenCMM {
         m_ballDiamSpin->setDecimals(4);
         m_ballDiamSpin->setValue(m_certifiedBallDiamMm);
         m_ballDiamSpin->setSuffix(" mm");
+        connect(m_ballDiamSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) {
+            invalidateSolvedCalibration();
+            updateStatusDisplay();
+        });
 
         m_hitCountLbl = new QLabel("0 hits recorded (Minimum 5 required)", progGroup);
         m_hitCountLbl->setStyleSheet("font-weight: bold; color: #61afef;");
@@ -128,35 +132,43 @@ namespace OpenCMM {
 
         // Dialog Buttons
         auto* dialogButtons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-        dialogButtons->button(QDialogButtonBox::Ok)->setText("Apply Calibration");
-        dialogButtons->button(QDialogButtonBox::Ok)->setEnabled(false);
+        m_applyBtn = dialogButtons->button(QDialogButtonBox::Ok);
+        m_applyBtn->setText("Apply Calibration");
+        m_applyBtn->setEnabled(false);
         connect(dialogButtons, &QDialogButtonBox::accepted, this, &CalibrationWidget::accept);
         connect(dialogButtons, &QDialogButtonBox::rejected, this, &CalibrationWidget::reject);
         mainLayout->addWidget(dialogButtons);
+    }
 
-        connect(this, &CalibrationWidget::calibrationCompleted, this, [dialogButtons](double, double) {
-            dialogButtons->button(QDialogButtonBox::Ok)->setEnabled(true);
-            });
+    void CalibrationWidget::invalidateSolvedCalibration() {
+        m_success = false;
+        if (m_applyBtn) {
+            m_applyBtn->setEnabled(false);
+        }
+    }
+
+    void CalibrationWidget::accept() {
+        if (!m_success) return;
+        emit calibrationCompleted(m_solvedEffectiveRadiusMm, m_solvedSphericityMm);
+        QDialog::accept();
     }
 
     void CalibrationWidget::addCalibrationHit(const Eigen::Vector3d& hitPos) {
+        if (!hitPos.allFinite()) return;
         m_calibHits.push_back(hitPos);
+        invalidateSolvedCalibration();
         updateStatusDisplay();
     }
 
     void CalibrationWidget::resetCalibrationBuffer() {
         m_calibHits.clear();
-        m_success = false;
+        invalidateSolvedCalibration();
         updateStatusDisplay();
         m_statusBadgeLbl->setText("STATUS: BUFFER CLEARED");
         m_statusBadgeLbl->setStyleSheet("font-size: 12px; font-weight: bold; color: #e5c07b;");
         m_effRadResultLbl->setText("Effective Stylus Radius (R_eff): --");
         m_sphericityResultLbl->setText("Sphericity / Lobing Error: --");
         m_rmsResultLbl->setText("Master Sphere Center (X, Y, Z): --");
-
-        if (auto* btnBox = findChild<QDialogButtonBox*>()) {
-            btnBox->button(QDialogButtonBox::Ok)->setEnabled(false);
-        }
     }
 
     void CalibrationWidget::updateStatusDisplay() {
@@ -173,6 +185,14 @@ namespace OpenCMM {
         else {
             m_computeBtn->setEnabled(false);
             m_hitCountLbl->setStyleSheet("font-weight: bold; color: #e5c07b;");
+            if (count > 0) {
+                m_statusBadgeLbl->setText(QString("STATUS: COLLECTING HITS (%1 / 5)").arg(count));
+                m_statusBadgeLbl->setStyleSheet("font-size: 12px; font-weight: bold; color: #e5c07b;");
+            }
+            else {
+                m_statusBadgeLbl->setText("STATUS: PENDING HITS");
+                m_statusBadgeLbl->setStyleSheet("font-size: 12px; font-weight: bold; color: #e5c07b;");
+            }
         }
     }
 
@@ -182,9 +202,11 @@ namespace OpenCMM {
         m_certifiedBallDiamMm = m_ballDiamSpin->value();
         ProbeCalibrationResult res = MetrologyMath::calibrateProbeOnMasterBall(m_calibHits, m_certifiedBallDiamMm);
 
-        if (!res.success) {
-            QMessageBox::critical(this, "Calibration Failed", "Sphere fitting failed. Ensure hits are well-distributed across the master sphere.");
-            m_statusBadgeLbl->setText("STATUS: SOLVE FAILED (Singular Distribution)");
+        if (!res.success || !std::isfinite(res.effectiveRadius) || res.effectiveRadius <= 0.0) {
+            invalidateSolvedCalibration();
+            QMessageBox::critical(this, "Calibration Failed",
+                "Sphere fitting failed or yielded an invalid stylus radius. Verify the certified Master Ball diameter and ensure hits are well-distributed across the sphere.");
+            m_statusBadgeLbl->setText("STATUS: SOLVE FAILED (Check Distribution / Ball Ø)");
             m_statusBadgeLbl->setStyleSheet("font-size: 12px; font-weight: bold; color: #e06c75;");
             return;
         }
@@ -192,6 +214,9 @@ namespace OpenCMM {
         m_solvedEffectiveRadiusMm = res.effectiveRadius;
         m_solvedSphericityMm = res.formError;
         m_success = true;
+        if (m_applyBtn) {
+            m_applyBtn->setEnabled(true);
+        }
 
         const int decimals = 4;
         m_effRadResultLbl->setText(QString("Effective Stylus Radius (R_eff): %1 mm  (Tip Ø: %2 mm)")
@@ -204,8 +229,6 @@ namespace OpenCMM {
             .arg(res.masterBallCenter.z(), 0, 'f', decimals));
         m_statusBadgeLbl->setText("STATUS: PASSED & QUALIFIED");
         m_statusBadgeLbl->setStyleSheet("font-size: 12px; font-weight: bold; color: #98c379;");
-
-        emit calibrationCompleted(m_solvedEffectiveRadiusMm, m_solvedSphericityMm);
     }
 
 } // namespace OpenCMM

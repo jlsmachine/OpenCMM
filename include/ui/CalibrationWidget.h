@@ -27,6 +27,7 @@ namespace OpenCMM {
     public slots:
         void addCalibrationHit(const Eigen::Vector3d& hitPos);
         void resetCalibrationBuffer();
+        void accept() override;
 
     signals:
         void calibrationCompleted(double effectiveRadiusMm, double sphericityMm);
@@ -37,6 +38,7 @@ namespace OpenCMM {
     private:
         void setupUi();
         void updateStatusDisplay();
+        void invalidateSolvedCalibration();
 
         double m_certifiedBallDiamMm = 25.4000;
         double m_solvedEffectiveRadiusMm = 1.5000;
@@ -54,6 +56,7 @@ namespace OpenCMM {
         QProgressBar* m_progressHits = nullptr;
         QPushButton* m_computeBtn = nullptr;
         QPushButton* m_clearBtn = nullptr;
+        QPushButton* m_applyBtn = nullptr;
     };
 
 } // namespace OpenCMM

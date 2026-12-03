@@ -39,6 +39,7 @@ namespace OpenCMM {
         Eigen::Vector3i sign{ 1, 1, 1 };
         Eigen::Vector3d travelMinMm{ 0.0, 0.0, -300.0 };
         Eigen::Vector3d travelMaxMm{ 500.0, 400.0, 0.0 };
+        // Local coordinate of the ruby probe tip inside the machine STEP assembly
         Eigen::Vector3d probeMountOffsetMm{ 0.0, 0.0, 0.0 };
         std::vector<KinematicLinkDef> links;
     };
@@ -46,9 +47,9 @@ namespace OpenCMM {
     class CmmDigitalTwin {
     public:
         CmmDigitalTwin() = default;
-        ~CmmDigitalTwin() = default;
+        ~CmmDigitalTwin();
 
-        void setContext(const Handle(AIS_InteractiveContext)& context) { m_context = context; }
+        void setContext(const Handle(AIS_InteractiveContext)& context);
         void clearScene();
         void buildDefaultBridgeMachine();
         bool loadMachinePackage(const QString& packagePath);
@@ -81,6 +82,7 @@ namespace OpenCMM {
         MachinePostConfig m_config;
         std::vector<RuntimeNode> m_nodes;
         Eigen::Vector3d m_lastPosMm = Eigen::Vector3d::Zero();
+        bool m_hasAppliedPosition = false;
         bool m_visible = true;
     };
 

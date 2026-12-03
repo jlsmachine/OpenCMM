@@ -14,6 +14,7 @@
 #include <QJsonObject>
 #include <QJsonDocument>
 #include <QAbstractItemView>
+#include <QSignalBlocker>
 #include <algorithm>
 
 namespace OpenCMM {
@@ -23,6 +24,7 @@ namespace OpenCMM {
             { "sys_settings",        "Settings...",        "⚙",  "System & Hardware" },
             { "sys_about",           "About",              "ℹ",  "System & Hardware" },
             { "sys_customize",       "Customize Ribbon",   "🛠", "System & Hardware" },
+            { "sys_mcp_toggle",      "MCP Server Toggle",  "🤖", "System & Hardware" },
             { "dro_zero",            "Zero XYZ",           "🎯", "Machine DRO" },
             { "dro_units",           "Units (mm/in)",      "📏", "Machine DRO" },
             { "buf_clear_points",    "Clear Points",       "🗑", "Point Buffer" },
@@ -54,11 +56,7 @@ namespace OpenCMM {
             { "cad_surface_dev",     "Surface Dev",        "🌡", "Point Cloud vs. CAD" },
             { "rep_edit_tol",        "Edit Tol...",        "±",  "Feature Evaluation" },
             { "rep_clear_all",       "Clear All",          "🧹", "Manage Features" },
-            { "rep_export_report",   "Export Report",      "📄", "Quality & DMIS Export" },
-            { "sys_settings",        "Settings...",        "⚙",  "System & Hardware" },
-            { "sys_about",           "About",              "ℹ",  "System & Hardware" },
-            { "sys_customize",       "Customize Ribbon",   "🛠", "System & Hardware" },
-            { "sys_mcp_toggle",      "MCP Server Toggle",  "🤖", "System & Hardware" }
+            { "rep_export_report",   "Export Report",      "📄", "Quality & DMIS Export" }
         };
     }
 
@@ -93,7 +91,7 @@ namespace OpenCMM {
             {
                 "CAD & Deviation", true, false,
                 { "cad_load_step", "cad_orient", "cad_auto_probe", "prog_create_feature",
-                  "dmis_save", "dmis_load", "dmis_run", "dmis_preflight", // <--- Or here
+                  "dmis_save", "dmis_load", "dmis_run", "dmis_preflight",
                   "datum_set_a", "datum_set_b", "datum_set_c", "cad_surface_dev" }
             },
             {
@@ -193,6 +191,8 @@ namespace OpenCMM {
             "QListWidget::item { padding: 5px 6px; border-bottom: 1px solid #23272e; }"
             "QListWidget::item:selected { background-color: #2d5a88; color: #ffffff; }"
             "QComboBox { background-color: #181a1f; color: #ffffff; border: 1px solid #4b5263; border-radius: 3px; padding: 4px 8px; font-weight: bold; }"
+            "QComboBox QAbstractItemView { background-color: #181a1f; color: #ffffff; selection-background-color: #2d5a88; }"
+            "QLineEdit { background-color: #181a1f; color: #ffffff; border: 1px solid #4b5263; border-radius: 3px; padding: 4px 8px; }"
             "QPushButton { background-color: #282c34; color: #abb2bf; border: 1px solid #4b5263; border-radius: 4px; padding: 5px 10px; font-weight: bold; }"
             "QPushButton:hover { background-color: #3e4451; color: #ffffff; border: 1px solid #61afef; }"
             "QPushButton:disabled { color: #5c6370; border-color: #2c313a; }"
@@ -264,6 +264,10 @@ namespace OpenCMM {
         m_tabCommandsListWidget->setDefaultDropAction(Qt::MoveAction);
         connect(m_tabCommandsListWidget->model(), &QAbstractItemModel::rowsMoved, this, [this]() {
             syncCurrentTabCommandsFromList();
+            updateCommandButtonsState();
+            });
+        connect(m_tabCommandsListWidget, &QListWidget::currentRowChanged, this, [this](int) {
+            updateCommandButtonsState();
             });
         cmdLayout->addWidget(m_tabCommandsListWidget, 1);
 
@@ -332,47 +336,53 @@ namespace OpenCMM {
     }
 
     void RibbonCustomizeDialog::populateTabList(int selectRow) {
-        m_updatingUi = true;
-        m_tabListWidget->clear();
+        {
+            QSignalBlocker blocker(m_tabListWidget);
+            m_tabListWidget->clear();
 
-        for (const auto& tab : m_tabs) {
-            const QString label = tab.isCustom ? (tab.name + "  [Custom]") : tab.name;
-            auto* item = new QListWidgetItem(label, m_tabListWidget);
-            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-            item->setCheckState(tab.visible ? Qt::Checked : Qt::Unchecked);
+            for (const auto& tab : m_tabs) {
+                const QString label = tab.isCustom ? (tab.name + "  [Custom]") : tab.name;
+                auto* item = new QListWidgetItem(label, m_tabListWidget);
+                item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+                item->setCheckState(tab.visible ? Qt::Checked : Qt::Unchecked);
+            }
         }
-        m_updatingUi = false;
 
         if (!m_tabs.empty()) {
             const int clamped = std::clamp(selectRow, 0, static_cast<int>(m_tabs.size()) - 1);
+            m_currentTabIndex = -1; // Force clean load of selected tab without syncing stale list
             m_tabListWidget->setCurrentRow(clamped);
+            onSelectedTabChanged(clamped);
         }
         else {
             m_currentTabIndex = -1;
             m_tabCommandsListWidget->clear();
+            updateCommandButtonsState();
         }
     }
 
     void RibbonCustomizeDialog::populateTabCommandsList(int tabIndex) {
-        m_updatingUi = true;
-        m_tabCommandsListWidget->clear();
+        {
+            QSignalBlocker blocker(m_tabCommandsListWidget);
+            m_tabCommandsListWidget->clear();
 
-        if (tabIndex >= 0 && tabIndex < static_cast<int>(m_tabs.size())) {
-            const auto& cmdIds = m_tabs[tabIndex].commandIds;
-            for (const QString& cid : cmdIds) {
-                const RibbonCommandMeta* meta = findCommandMeta(cid);
-                if (!meta) continue;
+            if (tabIndex >= 0 && tabIndex < static_cast<int>(m_tabs.size())) {
+                const auto& cmdIds = m_tabs[tabIndex].commandIds;
+                for (const QString& cid : cmdIds) {
+                    const RibbonCommandMeta* meta = findCommandMeta(cid);
+                    if (!meta) continue;
 
-                const QString text = QString("%1  %2   —   [%3]")
-                    .arg(meta->iconSymbol)
-                    .arg(meta->label)
-                    .arg(meta->groupTitle);
+                    const QString text = QString("%1  %2   —   [%3]")
+                        .arg(meta->iconSymbol)
+                        .arg(meta->label)
+                        .arg(meta->groupTitle);
 
-                auto* item = new QListWidgetItem(text, m_tabCommandsListWidget);
-                item->setData(Qt::UserRole, meta->id);
+                    auto* item = new QListWidgetItem(text, m_tabCommandsListWidget);
+                    item->setData(Qt::UserRole, meta->id);
+                }
             }
         }
-        m_updatingUi = false;
+        updateCommandButtonsState();
     }
 
     void RibbonCustomizeDialog::populateCatalogList(const QString& categoryFilter) {
@@ -392,7 +402,7 @@ namespace OpenCMM {
     }
 
     void RibbonCustomizeDialog::syncCurrentTabCommandsFromList() {
-        if (m_updatingUi || m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) {
+        if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) {
             return;
         }
         QStringList updated;
@@ -405,7 +415,21 @@ namespace OpenCMM {
         m_tabs[m_currentTabIndex].commandIds = updated;
     }
 
+    void RibbonCustomizeDialog::updateCommandButtonsState() {
+        const bool validTab = (m_currentTabIndex >= 0 && m_currentTabIndex < static_cast<int>(m_tabs.size()));
+        const int count = m_tabCommandsListWidget ? m_tabCommandsListWidget->count() : 0;
+        const int row = m_tabCommandsListWidget ? m_tabCommandsListWidget->currentRow() : -1;
+        const bool hasRow = validTab && (row >= 0 && row < count);
+
+        if (m_moveCmdUpBtn) m_moveCmdUpBtn->setEnabled(hasRow && row > 0);
+        if (m_moveCmdDownBtn) m_moveCmdDownBtn->setEnabled(hasRow && row + 1 < count);
+        if (m_removeCmdBtn) m_removeCmdBtn->setEnabled(hasRow);
+    }
+
     void RibbonCustomizeDialog::onSelectedTabChanged(int row) {
+        if (m_currentTabIndex >= 0 && m_currentTabIndex != row) {
+            syncCurrentTabCommandsFromList();
+        }
         m_currentTabIndex = row;
         populateTabCommandsList(row);
 
@@ -418,7 +442,7 @@ namespace OpenCMM {
     }
 
     void RibbonCustomizeDialog::onTabItemChanged(QListWidgetItem* item) {
-        if (m_updatingUi || !item) return;
+        if (!item) return;
         const int row = m_tabListWidget->row(item);
         if (row >= 0 && row < static_cast<int>(m_tabs.size())) {
             m_tabs[row].visible = (item->checkState() == Qt::Checked);
@@ -426,6 +450,7 @@ namespace OpenCMM {
     }
 
     void RibbonCustomizeDialog::onAddTabClicked() {
+        syncCurrentTabCommandsFromList();
         bool ok = false;
         QString name = QInputDialog::getText(
             this,
@@ -437,6 +462,14 @@ namespace OpenCMM {
         ).trimmed();
 
         if (!ok || name.isEmpty()) return;
+
+        for (const auto& t : m_tabs) {
+            if (t.name.compare(name, Qt::CaseInsensitive) == 0) {
+                QMessageBox::warning(this, "Duplicate Tab Name",
+                    QString("A Ribbon tab named '%1' already exists.").arg(name));
+                return;
+            }
+        }
 
         RibbonTabConfig newTab;
         newTab.name = name;
@@ -450,6 +483,7 @@ namespace OpenCMM {
 
     void RibbonCustomizeDialog::onRenameTabClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
 
         bool ok = false;
         QString newName = QInputDialog::getText(
@@ -462,6 +496,14 @@ namespace OpenCMM {
         ).trimmed();
 
         if (!ok || newName.isEmpty()) return;
+
+        for (size_t i = 0; i < m_tabs.size(); ++i) {
+            if (static_cast<int>(i) != m_currentTabIndex && m_tabs[i].name.compare(newName, Qt::CaseInsensitive) == 0) {
+                QMessageBox::warning(this, "Duplicate Tab Name",
+                    QString("Another Ribbon tab named '%1' already exists.").arg(newName));
+                return;
+            }
+        }
 
         m_tabs[m_currentTabIndex].name = newName;
         populateTabList(m_currentTabIndex);
@@ -490,18 +532,21 @@ namespace OpenCMM {
 
     void RibbonCustomizeDialog::onMoveTabUpClicked() {
         if (m_currentTabIndex <= 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         std::swap(m_tabs[m_currentTabIndex], m_tabs[m_currentTabIndex - 1]);
         populateTabList(m_currentTabIndex - 1);
     }
 
     void RibbonCustomizeDialog::onMoveTabDownClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex + 1 >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         std::swap(m_tabs[m_currentTabIndex], m_tabs[m_currentTabIndex + 1]);
         populateTabList(m_currentTabIndex + 1);
     }
 
     void RibbonCustomizeDialog::onAddCommandToTabClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         QListWidgetItem* catItem = m_catalogListWidget->currentItem();
         if (!catItem) return;
 
@@ -523,6 +568,7 @@ namespace OpenCMM {
 
     void RibbonCustomizeDialog::onRemoveCommandFromTabClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         const int row = m_tabCommandsListWidget->currentRow();
         if (row < 0 || row >= m_tabs[m_currentTabIndex].commandIds.size()) return;
 
@@ -535,6 +581,7 @@ namespace OpenCMM {
 
     void RibbonCustomizeDialog::onMoveCommandUpClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         const int row = m_tabCommandsListWidget->currentRow();
         if (row <= 0 || row >= m_tabs[m_currentTabIndex].commandIds.size()) return;
 
@@ -545,6 +592,7 @@ namespace OpenCMM {
 
     void RibbonCustomizeDialog::onMoveCommandDownClicked() {
         if (m_currentTabIndex < 0 || m_currentTabIndex >= static_cast<int>(m_tabs.size())) return;
+        syncCurrentTabCommandsFromList();
         const int row = m_tabCommandsListWidget->currentRow();
         if (row < 0 || row + 1 >= m_tabs[m_currentTabIndex].commandIds.size()) return;
 

@@ -716,12 +716,14 @@ namespace OpenCMM {
         if (m_view.IsNull()) {
             initOcct();
         }
+        if (m_context.IsNull()) return;
 
         STEPControl_Reader reader;
         IFSelect_ReturnStatus status = reader.ReadFile(filepath.toUtf8().constData());
-        if (status == IFSelect_RetDone) {
-            reader.TransferRoots();
+        if (status == IFSelect_RetDone && reader.TransferRoots() > 0) {
             TopoDS_Shape shape = reader.OneShape();
+            if (shape.IsNull()) return;
+
             Handle(AIS_Shape) aisShape = new AIS_Shape(shape);
             aisShape->SetColor(Quantity_NOC_STEELBLUE3);
 
@@ -731,8 +733,23 @@ namespace OpenCMM {
 
             applyVisualStyleToShape(aisShape);
             m_context->Activate(aisShape, AIS_Shape::SelectionMode(TopAbs_FACE));
-            m_view->FitAll();
+            if (!m_view.IsNull()) m_view->FitAll();
         }
+    }
+
+    void OcctViewport::clearCadModels() {
+        if (!m_context.IsNull()) {
+            for (const auto& shape : m_cadShapes) {
+                if (!shape.IsNull()) {
+                    m_context->Remove(shape, Standard_False);
+                }
+            }
+            m_context->UpdateCurrentViewer();
+        }
+        m_cadShapes.clear();
+        m_originalCadShapes.clear();
+        m_lastSelectedFace = CadFaceInfo{};
+        m_lastSelectedTopoFace.Nullify();
     }
 
     TopoDS_Shape OcctViewport::getCombinedCadShape() const {

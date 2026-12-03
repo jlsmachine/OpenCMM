@@ -69,6 +69,7 @@ namespace OpenCMM {
         const MachinePostConfig& machineConfig() const { return m_digitalTwin.config(); }
 
         void loadStepFile(const QString& filepath);
+        void clearCadModels();
         bool loadMachinePackage(const QString& packagePath);
         void resetDefaultMachine();
 

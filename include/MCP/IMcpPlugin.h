@@ -9,15 +9,18 @@ namespace OpenCMM {
 
     class IMcpHostBridge {
     public:
+        static constexpr int BRIDGE_ABI_VERSION = 1;
+
         virtual ~IMcpHostBridge() = default;
+        virtual int bridgeAbiVersion() const { return BRIDGE_ABI_VERSION; }
 
         virtual QJsonObject getMachineStatusJson() = 0;
         virtual QJsonArray getSolvedFeaturesJson() = 0;
         virtual QJsonArray getPlannedDmisFeaturesJson() = 0;
         virtual QJsonObject runPreFlightCheckJson() = 0;
         virtual QJsonObject createOfflineDmisFeatureJson(const QJsonObject& params) = 0;
-        virtual QJsonObject getCadFacesJson(const QJsonObject& filter = QJsonObject()) = 0;
-        virtual QJsonObject runDmisPlaybackJson(const QJsonObject& params = QJsonObject()) = 0;
+        virtual QJsonObject getCadFacesJson(const QJsonObject& filter) = 0;
+        virtual QJsonObject runDmisPlaybackJson(const QJsonObject& params) = 0;
         virtual QJsonObject exportInspectionFileJson(const QJsonObject& params) = 0;
         virtual QJsonObject solve321AlignmentJson(const QJsonObject& params) = 0;
         virtual QJsonObject evaluateGdtCalloutJson(const QJsonObject& params) = 0;

@@ -103,7 +103,14 @@ namespace OpenCMM {
         if (!m_serial || !m_serial->isOpen()) {
             return;
         }
-        m_buffer.append(m_serial->readAll());
+        processIncomingBytes(m_serial->readAll());
+    }
+
+    void PicoSerialController::processIncomingBytes(const QByteArray& chunk) {
+        if (chunk.isEmpty()) {
+            return;
+        }
+        m_buffer.append(chunk);
         if (m_buffer.size() > MAX_SERIAL_BUFFER_BYTES) {
             // Prevent unbounded memory growth from malformed streams lacking '\n'
             const qsizetype lastNl = m_buffer.lastIndexOf('\n');
@@ -139,7 +146,7 @@ namespace OpenCMM {
             }
 
             const std::string msgType = j.value("type", "");
-            if (msgType == "pong") {
+            if (msgType == "pong" || msgType == "ack" || msgType == "status") {
                 return;
             }
             if (msgType == "hello" || msgType == "boot") {

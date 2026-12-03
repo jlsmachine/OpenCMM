@@ -22,6 +22,7 @@ namespace OpenCMM {
         void sendRawCommand(const QString& cmd) override;
 
         void setAxisCalibration(const Eigen::Vector3d& scaleMm, const Eigen::Vector3i& sign);
+        void processIncomingBytes(const QByteArray& chunk);
 
         static constexpr double ENCODER_SCALE_MM = 0.001;
 

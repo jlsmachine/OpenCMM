@@ -381,6 +381,174 @@ namespace OpenCMM {
         return res;
     }
 
+    Slot2DFitResult MetrologyMath::fitObroundSlot2D(
+        const std::vector<Eigen::Vector3d>& pts,
+        const Eigen::Vector3d& planeNormal) {
+
+        Slot2DFitResult res;
+        if (pts.size() < 5 || !planeNormal.allFinite() || planeNormal.norm() < 1e-9) return res;
+
+        Eigen::Vector3d n = planeNormal.normalized();
+        const Eigen::Vector3d ref = (std::abs(n.x()) < 0.85)
+            ? Eigen::Vector3d(1.0, 0.0, 0.0)
+            : Eigen::Vector3d(0.0, 1.0, 0.0);
+        Eigen::Vector3d uAx = n.cross(ref).normalized();
+        Eigen::Vector3d vAx = n.cross(uAx).normalized();
+
+        Eigen::Vector3d mean3D = Eigen::Vector3d::Zero();
+        for (const auto& p : pts) {
+            if (!p.allFinite()) return res;
+            mean3D += p;
+        }
+        mean3D /= static_cast<double>(pts.size());
+        const double meanW = mean3D.dot(n);
+
+        std::vector<Eigen::Vector2d> uv(pts.size());
+        Eigen::Vector2d mean2D = Eigen::Vector2d::Zero();
+        for (size_t i = 0; i < pts.size(); ++i) {
+            uv[i] = Eigen::Vector2d(pts[i].dot(uAx), pts[i].dot(vAx));
+            mean2D += uv[i];
+        }
+        mean2D /= static_cast<double>(pts.size());
+
+        Eigen::Matrix2d cov2 = Eigen::Matrix2d::Zero();
+        for (const auto& q : uv) {
+            const Eigen::Vector2d d = q - mean2D;
+            cov2 += d * d.transpose();
+        }
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> eig2(cov2);
+        if (eig2.info() != Eigen::Success) return res;
+        Eigen::Vector2d dir2 = eig2.eigenvectors().col(1).normalized();
+        double theta = std::atan2(dir2.y(), dir2.x());
+
+        auto evalSlotCost = [&](double cx, double cy, double ang, double spineS, double& outMeanR, double& outForm) -> double {
+            const double c = std::cos(ang);
+            const double s = std::sin(ang);
+            const double halfS = 0.5 * std::max(0.0, spineS);
+
+            std::vector<double> dists(uv.size());
+            double sumR = 0.0;
+            for (size_t i = 0; i < uv.size(); ++i) {
+                const double dx = uv[i].x() - cx;
+                const double dy = uv[i].y() - cy;
+                const double para = dx * c + dy * s;
+                const double perp = -dx * s + dy * c;
+                const double excessPara = std::max(0.0, std::abs(para) - halfS);
+                const double d = std::sqrt(excessPara * excessPara + perp * perp);
+                dists[i] = d;
+                sumR += d;
+            }
+            outMeanR = sumR / static_cast<double>(uv.size());
+            double sse = 0.0;
+            double minD = std::numeric_limits<double>::max();
+            double maxD = std::numeric_limits<double>::lowest();
+            for (double d : dists) {
+                const double e = d - outMeanR;
+                sse += e * e;
+                minD = std::min(minD, d);
+                maxD = std::max(maxD, d);
+            }
+            outForm = std::max(0.0, maxD - minD);
+            return sse;
+        };
+
+        double bestCx = mean2D.x();
+        double bestCy = mean2D.y();
+        double bestTheta = theta;
+        double bestSpine = 0.0;
+        double bestR = 0.0;
+        double bestForm = 0.0;
+        double bestCost = std::numeric_limits<double>::max();
+
+        // Seed from both PCA axes (theta and theta + pi/2) to avoid 90-degree local minima
+        const double seedAngles[2] = { theta, theta + 1.5707963267948966 };
+        for (double seedAng : seedAngles) {
+            double minPara = std::numeric_limits<double>::max();
+            double maxPara = std::numeric_limits<double>::lowest();
+            double minPerp = std::numeric_limits<double>::max();
+            double maxPerp = std::numeric_limits<double>::lowest();
+            const double c0 = std::cos(seedAng);
+            const double s0 = std::sin(seedAng);
+            for (const auto& q : uv) {
+                const Eigen::Vector2d d = q - mean2D;
+                const double para = d.x() * c0 + d.y() * s0;
+                const double perp = -d.x() * s0 + d.y() * c0;
+                minPara = std::min(minPara, para);
+                maxPara = std::max(maxPara, para);
+                minPerp = std::min(minPerp, perp);
+                maxPerp = std::max(maxPerp, perp);
+            }
+
+            double cx = mean2D.x() + 0.5 * (minPara + maxPara) * c0 - 0.5 * (minPerp + maxPerp) * s0;
+            double cy = mean2D.y() + 0.5 * (minPara + maxPara) * s0 + 0.5 * (minPerp + maxPerp) * c0;
+            double ang = seedAng;
+            const double span = std::max({ 1.0, maxPara - minPara, maxPerp - minPerp });
+            double spine = std::max(0.0, (maxPara - minPara) - (maxPerp - minPerp));
+            double rCur = 0.5 * (maxPerp - minPerp);
+            double fCur = 0.0;
+            double costCur = evalSlotCost(cx, cy, ang, spine, rCur, fCur);
+
+            double stepPos = std::max(0.25, 0.05 * span);
+            double stepAng = 0.08;
+            double stepSpine = std::max(0.25, 0.08 * span);
+
+            for (int iter = 0; iter < 120; ++iter) {
+                bool improved = false;
+                const double deltas[8][4] = {
+                    { stepPos, 0, 0, 0 }, { -stepPos, 0, 0, 0 },
+                    { 0, stepPos, 0, 0 }, { 0, -stepPos, 0, 0 },
+                    { 0, 0, stepAng, 0 }, { 0, 0, -stepAng, 0 },
+                    { 0, 0, 0, stepSpine }, { 0, 0, 0, -stepSpine }
+                };
+
+                for (const auto& dl : deltas) {
+                    const double trialSpine = std::max(0.0, spine + dl[3]);
+                    double rVal = 0.0, fVal = 0.0;
+                    const double cVal = evalSlotCost(cx + dl[0], cy + dl[1], ang + dl[2], trialSpine, rVal, fVal);
+                    if (cVal < costCur - 1e-12) {
+                        costCur = cVal;
+                        cx += dl[0];
+                        cy += dl[1];
+                        ang += dl[2];
+                        spine = trialSpine;
+                        rCur = rVal;
+                        fCur = fVal;
+                        improved = true;
+                    }
+                }
+
+                if (!improved) {
+                    stepPos *= 0.5;
+                    stepAng *= 0.5;
+                    stepSpine *= 0.5;
+                    if (stepPos < 1e-5 && stepAng < 1e-6 && stepSpine < 1e-5) break;
+                }
+            }
+
+            if (costCur < bestCost && rCur > 1e-4) {
+                bestCost = costCur;
+                bestCx = cx;
+                bestCy = cy;
+                bestTheta = ang;
+                bestSpine = spine;
+                bestR = rCur;
+                bestForm = fCur;
+            }
+        }
+
+        res.success = (bestR > 1e-4);
+        res.normal = n;
+        res.center = bestCx * uAx + bestCy * vAx + meanW * n;
+        res.majorAxis = (std::cos(bestTheta) * uAx + std::sin(bestTheta) * vAx).normalized();
+        if (res.majorAxis.x() < -1e-4 || (std::abs(res.majorAxis.x()) <= 1e-4 && res.majorAxis.y() < 0.0)) {
+            res.majorAxis = -res.majorAxis;
+        }
+        res.rubyRadius = bestR;
+        res.spineLength = bestSpine;
+        res.formError = bestForm;
+        return res;
+    }
+
     FeatureRelationResult MetrologyMath::computeFeatureRelation(
         const MeasuredFeature& featA,
         const MeasuredFeature& featB,

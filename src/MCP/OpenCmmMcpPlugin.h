@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "mcp/IMcpPlugin.h"
+#include "MCP/IMcpPlugin.h"
 #include <QObject>
 #include <QString>
 #include <QJsonObject>

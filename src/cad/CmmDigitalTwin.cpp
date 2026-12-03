@@ -81,7 +81,60 @@ namespace OpenCMM {
             return false;
         }
 
+        bool isSafeArchiveEntryPath(const QString& entry) {
+            const QString trimmed = entry.trimmed();
+            if (trimmed.isEmpty() || trimmed.contains(QChar('\0'))) {
+                return false;
+            }
+            if (trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+                return false;
+            }
+            // Reject Windows drive letters (e.g., C:\...) or alternate data streams
+            if (trimmed.size() >= 2 && trimmed[1] == ':') {
+                return false;
+            }
+            const QString normalized = QString(trimmed).replace('\\', '/');
+            const QStringList parts = normalized.split('/', Qt::SkipEmptyParts);
+            for (const QString& part : parts) {
+                if (part == "..") {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool isCanonicalPathWithinBase(const QString& baseDir, const QString& candidatePath) {
+            const QString canonBase = QDir(baseDir).canonicalPath();
+            if (canonBase.isEmpty()) return false;
+            const QString canonTarget = QFileInfo(candidatePath).canonicalFilePath();
+            if (canonTarget.isEmpty()) return false;
+
+            const QString baseNorm = QDir::cleanPath(canonBase);
+            const QString targetNorm = QDir::cleanPath(canonTarget);
+#ifdef _WIN32
+            const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+            const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+            if (targetNorm.compare(baseNorm, cs) == 0) {
+                return true;
+            }
+            const QString prefix = baseNorm.endsWith('/') ? baseNorm : (baseNorm + '/');
+            return targetNorm.startsWith(prefix, cs);
+        }
+
     } // namespace
+
+    CmmDigitalTwin::~CmmDigitalTwin() {
+        clearScene();
+    }
+
+    void CmmDigitalTwin::setContext(const Handle(AIS_InteractiveContext)& context) {
+        if (m_context != context) {
+            clearScene();
+            m_context = context;
+        }
+    }
 
     void CmmDigitalTwin::clearScene() {
         if (!m_context.IsNull()) {
@@ -94,6 +147,7 @@ namespace OpenCMM {
             }
         }
         m_nodes.clear();
+        m_hasAppliedPosition = false;
     }
 
     void CmmDigitalTwin::buildDefaultBridgeMachine() {
@@ -157,11 +211,34 @@ namespace OpenCMM {
             return false;
         }
 
+#ifdef _WIN32
         // Explicitly use Windows System32\tar.exe (bsdtar) so Git/MSYS2 GNU tar does not intercept and fail on .cmm ZIPs
         const QString sysRoot = QProcessEnvironment::systemEnvironment().value("SystemRoot", "C:/Windows");
         QString tarExe = QDir::cleanPath(sysRoot + "/System32/tar.exe");
         if (!QFileInfo::exists(tarExe)) {
             tarExe = "tar.exe";
+        }
+#else
+        const QString tarExe = "tar";
+#endif
+
+        // Zip-Slip defense: pre-inspect archive contents before extraction
+        {
+            QProcess listProc;
+            listProc.start(tarExe, { "-tf", QDir::toNativeSeparators(packagePath) });
+            if (!listProc.waitForFinished(15000) || listProc.exitCode() != 0) {
+                return false;
+            }
+            const QString listing = QString::fromUtf8(listProc.readAllStandardOutput());
+            const QStringList entries = listing.split('\n', Qt::SkipEmptyParts);
+            if (entries.isEmpty()) {
+                return false;
+            }
+            for (const QString& entry : entries) {
+                if (!isSafeArchiveEntryPath(entry)) {
+                    return false;
+                }
+            }
         }
 
         QProcess tarProc;
@@ -180,6 +257,9 @@ namespace OpenCMM {
             else {
                 return false;
             }
+        }
+        if (!isCanonicalPathWithinBase(tempDir.path(), jsonPath)) {
+            return false;
         }
 
         QFile f(jsonPath);
@@ -291,16 +371,19 @@ namespace OpenCMM {
         outSolidNames.clear();
 
         if (!def.stepFile.empty() && !baseDir.isEmpty()) {
-            QString fullStepPath = QDir(baseDir).filePath(QString::fromStdString(def.stepFile));
-            if (QFileInfo::exists(fullStepPath)) {
-                outSolidNames = extractStepSolidNames(fullStepPath);
+            const QString relStep = QString::fromStdString(def.stepFile);
+            if (isSafeArchiveEntryPath(relStep)) {
+                const QString fullStepPath = QDir(baseDir).filePath(relStep);
+                if (QFileInfo::exists(fullStepPath) && isCanonicalPathWithinBase(baseDir, fullStepPath)) {
+                    outSolidNames = extractStepSolidNames(fullStepPath);
 
-                STEPControl_Reader reader;
-                if (reader.ReadFile(fullStepPath.toUtf8().constData()) == IFSelect_RetDone) {
-                    reader.TransferRoots();
-                    TopoDS_Shape stepShape = reader.OneShape();
-                    if (!stepShape.IsNull()) {
-                        return stepShape;
+                    STEPControl_Reader reader;
+                    if (reader.ReadFile(fullStepPath.toUtf8().constData()) == IFSelect_RetDone) {
+                        reader.TransferRoots();
+                        TopoDS_Shape stepShape = reader.OneShape();
+                        if (!stepShape.IsNull()) {
+                            return stepShape;
+                        }
                     }
                 }
             }
@@ -334,18 +417,52 @@ namespace OpenCMM {
     void CmmDigitalTwin::rebuildAisNodes(const QString& baseDir) {
         clearScene();
 
-        for (size_t i = 0; i < m_config.links.size(); ++i) {
+        // Topologically sort kinematic links so parents always precede children
+        // regardless of JSON ordering, while safely breaking any cycles.
+        const size_t nLinks = m_config.links.size();
+        std::map<std::string, size_t> idToOrigIdx;
+        for (size_t i = 0; i < nLinks; ++i) {
+            if (!m_config.links[i].id.empty() && !idToOrigIdx.count(m_config.links[i].id)) {
+                idToOrigIdx[m_config.links[i].id] = i;
+            }
+        }
+
+        std::vector<size_t> orderedOrigIndices;
+        orderedOrigIndices.reserve(nLinks);
+        std::vector<int> visitState(nLinks, 0); // 0=unvisited, 1=visiting, 2=visited
+
+        auto visit = [&](auto&& self, size_t idx) -> void {
+            if (visitState[idx] != 0) return;
+            visitState[idx] = 1;
+            const std::string& pId = m_config.links[idx].parentId;
+            if (!pId.empty()) {
+                auto it = idToOrigIdx.find(pId);
+                if (it != idToOrigIdx.end() && visitState[it->second] == 0) {
+                    self(self, it->second);
+                }
+            }
+            visitState[idx] = 2;
+            orderedOrigIndices.push_back(idx);
+        };
+        for (size_t i = 0; i < nLinks; ++i) {
+            visit(visit, i);
+        }
+
+        std::map<std::string, int> idToNodeIdx;
+        for (size_t ord = 0; ord < orderedOrigIndices.size(); ++ord) {
+            const KinematicLinkDef& linkDef = m_config.links[orderedOrigIndices[ord]];
             RuntimeNode node;
-            node.def = m_config.links[i];
+            node.def = linkDef;
             node.visible = true;
 
             if (!node.def.parentId.empty()) {
-                for (size_t j = 0; j < i; ++j) {
-                    if (m_config.links[j].id == node.def.parentId) {
-                        node.parentIndex = static_cast<int>(j);
-                        break;
-                    }
+                auto pit = idToNodeIdx.find(node.def.parentId);
+                if (pit != idToNodeIdx.end()) {
+                    node.parentIndex = pit->second;
                 }
+            }
+            if (!node.def.id.empty() && !idToNodeIdx.count(node.def.id)) {
+                idToNodeIdx[node.def.id] = static_cast<int>(ord);
             }
 
             std::vector<std::string> solidNames;
@@ -413,10 +530,15 @@ namespace OpenCMM {
     }
 
     void CmmDigitalTwin::updateMachinePosition(double xMm, double yMm, double zMm) {
-        m_lastPosMm = Eigen::Vector3d(xMm, yMm, zMm);
+        const Eigen::Vector3d nextPos(xMm, yMm, zMm);
+        if (m_hasAppliedPosition && (nextPos - m_lastPosMm).squaredNorm() < 1e-12) {
+            return;
+        }
+        m_lastPosMm = nextPos;
         if (m_context.IsNull() || m_nodes.empty()) {
             return;
         }
+        m_hasAppliedPosition = true;
 
         const Eigen::Vector3d& mountOff = m_config.probeMountOffsetMm;
         std::vector<Eigen::Vector3d> worldTranslations(m_nodes.size(), Eigen::Vector3d::Zero());
@@ -503,12 +625,13 @@ namespace OpenCMM {
                     for (auto& ais : node.aisShapes) {
                         if (ais.IsNull()) continue;
                         if (m_visible && node.visible) {
-                            m_context->Display(ais, AIS_Shaded, -1, Standard_True);
+                            m_context->Display(ais, AIS_Shaded, -1, Standard_False);
                         }
                         else {
-                            m_context->Erase(ais, Standard_True);
+                            m_context->Erase(ais, Standard_False);
                         }
                     }
+                    m_context->UpdateCurrentViewer();
                 }
                 break;
             }

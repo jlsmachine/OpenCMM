@@ -63,10 +63,10 @@ namespace OpenCMM {
         void populateTabCommandsList(int tabIndex);
         void populateCatalogList(const QString& categoryFilter = QString());
         void syncCurrentTabCommandsFromList();
+        void updateCommandButtonsState();
 
         std::vector<RibbonTabConfig> m_tabs;
         int m_currentTabIndex = -1;
-        bool m_updatingUi = false;
 
         QListWidget* m_tabListWidget = nullptr;
         QListWidget* m_tabCommandsListWidget = nullptr;

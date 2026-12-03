@@ -10,6 +10,8 @@
 #include <QPlainTextEdit>
 #include <Eigen/Dense>  // <--- Required for Eigen::Vector3d and Eigen::Vector3i
 #include <QLabel>
+#include <QPushButton>
+#include <optional>
 
 #include "core/Units.h"
 
@@ -78,7 +80,8 @@ namespace OpenCMM {
         QLabel* m_diagRawYLbl = nullptr;
         QLabel* m_diagRawZLbl = nullptr;
         QLabel* m_diagProbeLbl = nullptr;
-        // Inside private: section of SettingsDialog
+        QPushButton* m_connectTestBtn = nullptr;
+        std::optional<bool> m_lastProbeTriggered;
         QComboBox* m_themeCombo = nullptr;
     };
 

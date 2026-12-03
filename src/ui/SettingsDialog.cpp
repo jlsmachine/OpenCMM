@@ -15,9 +15,11 @@
 #include <QCheckBox>
 #include <QGridLayout>
 #include <QMessageBox>
+#include <QFileInfo>
+#include <QDir>
 #include <QSettings>
 
-#include "dmis/ChFileParser.h"
+#include "DMIS/ChFileParser.h"
 
 
 
@@ -78,34 +80,43 @@ namespace OpenCMM {
             );
             if (!filePath.isEmpty()) {
                 m_machinePathEdit->setText(filePath);
-
-                // --- Parse and Validate DMIS 5.3 Characterization File (.chf) ---
-                // Note: Since .cmm files are ZIP archives, in a fully automated pipeline 
-                // you would extract the .chf file first. For local development or uncompressed 
-                // folders, you can point directly to the unpacked .chf file:
-                QString chfPath = "Machines/Helmel_Checkmaster/Helmel_Checkmaster.chf";
-
-                try {
-                    OpenCMM::CharacterizationProfile profile = OpenCMM::ChFileParser::loadCheckmasterProfile(chfPath.toStdString());
-
-                    QString profileInfo = QString("Loaded Machine Package & Verified DMIS 5.3 .chf Profile:\n"
-                        "- Max Identifier Length: %1 chars\n"
-                        "- QIF 2.1 Support: %2\n"
-                        "- QPId Interoperability: %3\n"
-                        "- Supported Algorithms: %4 definitions")
-                        .arg(profile.maxIdentifierLength)
-                        .arg(profile.supportsQif ? "ENABLED" : "DISABLED")
-                        .arg(profile.supportsQpId ? "ENABLED" : "DISABLED")
-                        .arg(profile.algDefs.size());
-
-                    QMessageBox::information(this, "DMIS 5.3 Profile Verified", profileInfo);
-                }
-                catch (const std::exception& e) {
-                    // Fallback notice if the .chf file isn't found at the target relative path yet
-                    QMessageBox::warning(this, "ChFile Notice", QString("Machine package loaded, but .chf verification skipped: %1").arg(e.what()));
-                }
-
                 emit machinePackageLoaded(filePath);
+
+                // Resolve a matching .chf characterization file in the selected machine package's directory
+                QString chfPath;
+                const QFileInfo pkgInfo(filePath);
+                const QString sameStemChf = pkgInfo.dir().filePath(pkgInfo.completeBaseName() + ".chf");
+                if (QFileInfo::exists(sameStemChf)) {
+                    chfPath = sameStemChf;
+                }
+                else {
+                    const QFileInfoList chfFiles = pkgInfo.dir().entryInfoList({ "*.chf" }, QDir::Files);
+                    if (!chfFiles.isEmpty()) {
+                        chfPath = chfFiles.first().absoluteFilePath();
+                    }
+                }
+
+                if (!chfPath.isEmpty()) {
+                    try {
+                        OpenCMM::CharacterizationProfile profile = OpenCMM::ChFileParser::loadCheckmasterProfile(chfPath.toStdString());
+
+                        QString profileInfo = QString("Verified DMIS 5.3 .chf Profile (%1):\n"
+                            "- Max Identifier Length: %2 chars\n"
+                            "- QIF 2.1 Support: %3\n"
+                            "- QPId Interoperability: %4\n"
+                            "- Supported Algorithms: %5 definitions")
+                            .arg(QFileInfo(chfPath).fileName())
+                            .arg(profile.maxIdentifierLength)
+                            .arg(profile.supportsQif ? "ENABLED" : "DISABLED")
+                            .arg(profile.supportsQpId ? "ENABLED" : "DISABLED")
+                            .arg(profile.algDefs.size());
+
+                        QMessageBox::information(this, "DMIS 5.3 Profile Verified", profileInfo);
+                    }
+                    catch (const std::exception& e) {
+                        QMessageBox::warning(this, "ChFile Notice", QString("Machine package selected, but .chf verification failed: %1").arg(e.what()));
+                    }
+                }
             }
             });
         auto* resetMachineBtn = new QPushButton("Reset Default", machineGroup);
@@ -168,17 +179,20 @@ namespace OpenCMM {
         m_baudCombo->addItems({ "9600", "19200", "38400", "57600", "115200", "230400" });
         m_baudCombo->setCurrentText("115200");
 
-        auto* connectTestBtn = new QPushButton("Connect Port", serialGroup);
-        connectTestBtn->setStyleSheet("background-color: #28a745; color: white;");
-        connect(connectTestBtn, &QPushButton::clicked, this, [this]() {
-            emit serialPortConnectRequested(m_portCombo->currentData().toString(), m_baudCombo->currentText().toInt());
+        m_connectTestBtn = new QPushButton("Connect Port", serialGroup);
+        m_connectTestBtn->setStyleSheet("background-color: #28a745; color: white;");
+        m_connectTestBtn->setEnabled(false);
+        connect(m_connectTestBtn, &QPushButton::clicked, this, [this]() {
+            const QString port = m_portCombo->currentData().toString().trimmed();
+            if (port.isEmpty()) return;
+            emit serialPortConnectRequested(port, m_baudCombo->currentText().toInt());
             });
 
         serialLayout->addWidget(new QLabel("Port:", serialGroup));
         serialLayout->addWidget(m_portCombo, 1);
         serialLayout->addWidget(new QLabel("Baud:", serialGroup));
         serialLayout->addWidget(m_baudCombo);
-        serialLayout->addWidget(connectTestBtn);
+        serialLayout->addWidget(m_connectTestBtn);
         diagLayout->addWidget(serialGroup);
 
         auto* diagGroup = new QGroupBox("Pico 2 Raw Encoder & Serial Diagnostics", tabDiag);
@@ -307,6 +321,7 @@ namespace OpenCMM {
             );
             if (resp != QMessageBox::Yes) return;
             emit factoryResetRequested();
+            reject();
             });
 
         // --- New Window Layout Reset Button ---
@@ -339,7 +354,6 @@ namespace OpenCMM {
                 "Layout Reset Successful",
                 "Window layout and docks have been restored to defaults."
             );
-            accept();
             });
 
         bottomRow->addWidget(factoryResetBtn);
@@ -405,7 +419,17 @@ namespace OpenCMM {
             m_portCombo->addItem(p, p);
         }
         if (!currentPort.isEmpty()) {
-            m_portCombo->setCurrentText(currentPort);
+            const int idx = m_portCombo->findData(currentPort);
+            if (idx >= 0) {
+                m_portCombo->setCurrentIndex(idx);
+            }
+            else {
+                m_portCombo->addItem(currentPort, currentPort);
+                m_portCombo->setCurrentIndex(m_portCombo->count() - 1);
+            }
+        }
+        if (m_connectTestBtn) {
+            m_connectTestBtn->setEnabled(m_portCombo->count() > 0);
         }
     }
 
@@ -424,7 +448,8 @@ namespace OpenCMM {
         if (m_diagRawYLbl) m_diagRawYLbl->setText(QString("Y Raw: %1 cts").arg(rawY));
         if (m_diagRawZLbl) m_diagRawZLbl->setText(QString("Z Raw: %1 cts").arg(rawZ));
 
-        if (m_diagProbeLbl) {
+        if (m_diagProbeLbl && (!m_lastProbeTriggered.has_value() || *m_lastProbeTriggered != probeTriggered)) {
+            m_lastProbeTriggered = probeTriggered;
             if (probeTriggered) {
                 m_diagProbeLbl->setText("PROBE: TRIGGERED (HIT)");
                 m_diagProbeLbl->setStyleSheet("background-color: #4b1d1d; color: #ff6b6b; font-family: Consolas, monospace; font-size: 12px; font-weight: bold; padding: 6px; border: 1px solid #e06c75; border-radius: 4px;");
